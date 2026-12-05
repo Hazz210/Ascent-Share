@@ -107,6 +107,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  unmounted = true
   stopPendingMode()
   stopPreviewPolling()
 })
@@ -116,6 +117,7 @@ onUnmounted(() => {
 // changed are swapped in, so thumbnails that are already showing keep their
 // URLs and don't reload on every poll.
 let previewPollInterval = null
+let unmounted = false
 
 const hasPendingPreviews = (s) =>
   !!s && !s.locked && !!s.files?.some((f) => f.preview?.status === 'pending')
@@ -126,7 +128,7 @@ const stopPreviewPolling = () => {
 }
 
 const syncPreviewPolling = () => {
-  if (!hasPendingPreviews(share.value)) {
+  if (unmounted || !hasPendingPreviews(share.value)) {
     stopPreviewPolling()
   } else if (!previewPollInterval) {
     previewPollInterval = setInterval(pollPreviews, 15000)
@@ -149,13 +151,15 @@ const keepUnchangedPreviews = (updated) => {
 const pollPreviews = async () => {
   try {
     const updated = await getShare(props.downloadShareCode, password.value || null)
+    // A poll still in flight at unmount must not touch state or restart polling
+    if (unmounted) return
     if (share.value && !updated.locked) {
       share.value = keepUnchangedPreviews(updated)
     }
   } catch (_) {
     // ignore transient poll errors
   }
-  syncPreviewPolling()
+  if (!unmounted) syncPreviewPolling()
 }
 
 const showShare = (loaded) => {
@@ -260,6 +264,15 @@ const downloadPasswordProtectedFiles = () => {
 
 const isGallery = computed(() => !!share.value?.has_gallery && !share.value.locked)
 
+const galleryProps = computed(() => ({
+  share: share.value,
+  shareCode: props.downloadShareCode,
+  password: share.value?.password_protected ? password.value : ''
+}))
+
+// Renders its slot as is: the non-gallery page, in its usual order
+const Passthrough = (_, { slots }) => slots.default?.()
+
 const downloadAll = () => {
   share.value.password_protected ? downloadPasswordProtectedFiles() : downloadFiles()
 }
@@ -340,16 +353,15 @@ const filesByDirectory = computed(() => {
       </div>
     </template>
     <template v-else-if="share">
-      <!-- Gallery: header, chips and grid; the banners and message below
-           still show, placed between them by _gallery.scss -->
-      <share-gallery
-        v-if="isGallery"
-        :share="share"
-        :share-code="downloadShareCode"
-        :password="share.password_protected ? password : ''"
-        @download-all="downloadAll"
-      />
-      <template v-else>
+      <!-- Gallery: ShareGallery renders its header, chips and grid, with this
+           content (only the banners and message) between the chips and the
+           grid. Otherwise Passthrough renders all of it in place, as before. -->
+      <component
+        :is="isGallery ? ShareGallery : Passthrough"
+        v-bind="isGallery ? galleryProps : {}"
+        v-on="isGallery ? { 'download-all': downloadAll } : {}"
+      >
+      <template v-if="!isGallery">
       <h1 class="share-name">
         <Boxes />
         {{ share.name }}
@@ -440,6 +452,7 @@ const filesByDirectory = computed(() => {
         </button>
       </div>
       </template>
+      </component>
     </template>
     <template v-else>
       <template v-if="shareExpired">

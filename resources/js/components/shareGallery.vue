@@ -5,9 +5,9 @@ import { Boxes, Check, Play, Loader2, FileImage, FileVideo, FileIcon } from 'luc
 
 // The gallery version of the download page: header bar, stat chips, then a
 // grid of thumbnails with inline video and tick-to-download selection. It has
-// several root nodes so the processing banners and the sender's message,
-// which downloader.vue still renders, can sit between the chips and the grid
-// (see the `order` rules in _gallery.scss).
+// several root nodes so they sit straight in the download panel. The default
+// slot (downloader.vue's processing banners and sender's message) renders
+// between the chips and the grid.
 
 const props = defineProps({
   share: { type: Object, required: true },
@@ -76,6 +76,17 @@ const onTileClick = (file) => {
   // Photos do nothing on click until something is selected
   if (selectedCount.value > 0) toggle(file)
 }
+
+// Video tiles are buttons for the keyboard. Only keys on the tile itself
+// count, so Space on the video's own controls or on the tick still works.
+const onTileKeydown = (event, file) => {
+  if (event.target !== event.currentTarget) return
+  if (event.key !== 'Enter' && event.key !== ' ') return
+  event.preventDefault()
+  onTileClick(file)
+}
+
+const tileIsButton = (file) => isPlayableVideo(file) && playingId.value !== file.id
 
 const duration = (seconds) => {
   if (seconds == null) return ''
@@ -153,6 +164,8 @@ const onDownload = () => {
     </div>
   </div>
 
+  <slot />
+
   <div class="gallery-body" :class="{ 'gallery-body--selecting': selectedCount > 0 }">
     <section class="gallery-section" v-for="section in sections" :key="section.folder">
       <h2 class="gallery-folder" v-if="section.heading">{{ section.heading }}</h2>
@@ -165,28 +178,30 @@ const onDownload = () => {
             'gallery-tile--selected': isSelected(file),
             'gallery-tile--video': file.preview.kind === 'video',
             'gallery-tile--playing': playingId === file.id,
-            'gallery-tile--neutral': file.preview.status !== 'ready'
+            'gallery-tile--neutral': !(file.preview.status === 'ready' && file.preview.thumb_url)
           }"
           :title="file.name"
+          :tabindex="tileIsButton(file) ? 0 : undefined"
+          :role="tileIsButton(file) ? 'button' : undefined"
+          :aria-label="tileIsButton(file) ? file.name : undefined"
           @click="onTileClick(file)"
+          @keydown="onTileKeydown($event, file)"
         >
-          <template v-if="file.preview.status === 'ready'">
-            <video
-              v-if="playingId === file.id && file.preview.video_url"
-              :src="mediaUrl(file.preview.video_url)"
-              controls
-              playsinline
-              autoplay
-              @click.stop
-            ></video>
-            <template v-else>
-              <img :src="mediaUrl(file.preview.thumb_url)" :alt="file.name" loading="lazy" />
-              <template v-if="file.preview.kind === 'video'">
-                <span class="gallery-play"><Play /></span>
-                <span class="gallery-duration" v-if="file.preview.duration_seconds != null">
-                  {{ duration(file.preview.duration_seconds) }}
-                </span>
-              </template>
+          <video
+            v-if="playingId === file.id && isPlayableVideo(file)"
+            :src="mediaUrl(file.preview.video_url)"
+            controls
+            playsinline
+            autoplay
+            @click.stop
+          ></video>
+          <template v-else-if="file.preview.status === 'ready' && file.preview.thumb_url">
+            <img :src="mediaUrl(file.preview.thumb_url)" :alt="file.name" loading="lazy" />
+            <template v-if="file.preview.kind === 'video'">
+              <span class="gallery-play"><Play /></span>
+              <span class="gallery-duration" v-if="file.preview.duration_seconds != null">
+                {{ duration(file.preview.duration_seconds) }}
+              </span>
             </template>
           </template>
           <div class="gallery-placeholder" v-else-if="file.preview.status === 'pending'">

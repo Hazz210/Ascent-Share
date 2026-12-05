@@ -25,14 +25,8 @@
   padding-top: 0;
   padding-bottom: 0;
 
-  // shareGallery.vue renders the header, chips and grid; downloader.vue still
-  // renders the processing banners and the sender's message. Put them in the
-  // spec's order: header, chips, banners, message, grid.
-  > .gallery-header { order: 0; }
-  > .gallery-stats { order: 1; }
-  > .processing-banner { order: 2; }
-  > .share-message { order: 3; margin-top: 0 !important; }
-  > .gallery-body { order: 4; }
+  // The sender's message sits flush between the chips/banners and the grid
+  > .share-message { margin-top: 0 !important; }
 }
 
 .gallery-header {
@@ -211,6 +205,11 @@
     cursor: pointer;
   }
 
+  &[role="button"]:focus-visible {
+    outline: 2px dashed var(--input-border-color-focus);
+    outline-offset: -2px;
+  }
+
   &--playing {
     background: #000;
   }
@@ -349,9 +348,25 @@
   }
 }
 
-// A playing video keeps its controls clear of the tick
+// A playing video keeps its controls clear of the tick on hover-capable
+// screens while nothing is selected. Hidden means unclickable too.
 .gallery-tile--playing:not(.gallery-tile--selected) .gallery-check {
   opacity: 0 !important;
+  visibility: hidden;
+}
+
+// ...but once anything is selected, or on touch screens, the tick is the only
+// way to select a video, so it always shows.
+.gallery-body--selecting .gallery-tile--playing .gallery-check {
+  opacity: 1 !important;
+  visibility: visible;
+}
+
+@media (hover: none) {
+  .gallery-body .gallery-tile--playing .gallery-check {
+    opacity: 1 !important;
+    visibility: visible;
+  }
 }
 
 .gallery-other {
