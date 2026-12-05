@@ -45,6 +45,7 @@ class CreateShareZip implements ShouldQueue
     if ($this->share->file_count == 1) {
       $this->share->status = 'ready';
       $this->share->save();
+      GenerateSharePreviews::dispatchFor($this->share);
       RecalculatePhysicalStorage::dispatch();
       return;
     }
@@ -57,8 +58,13 @@ class CreateShareZip implements ShouldQueue
       // The zip now holds everything, so drop the loose copies to keep disk
       // use at one copy per share. Adding files unpacks the zip again first
       // (Share::restoreFolderFromZip), single files are read straight from
-      // the zip, and clones hard-link the zip.
-      $this->removeSourceFolder($sourcePath);
+      // the zip, and clones hard-link the zip. Photos and videos are still
+      // needed for their previews, so GenerateSharePreviews drops the folder
+      // once it is done with them.
+      GenerateSharePreviews::dispatchFor($this->share);
+      if (!$this->share->files()->where('preview_status', 'pending')->exists()) {
+        self::removeSourceFolder($this->share, $sourcePath);
+      }
       RecalculatePhysicalStorage::dispatch();
     } catch (\Exception $e) {
       // Don't leave a half-written zip behind: the check at the top would
@@ -128,7 +134,7 @@ class CreateShareZip implements ShouldQueue
     return true;
   }
 
-  private function removeSourceFolder(string $sourcePath): void
+  public static function removeSourceFolder(Share $share, string $sourcePath): void
   {
     $sharesRoot = storage_path('app/shares');
     if (is_link($sourcePath) || !is_dir($sourcePath)) {
@@ -136,16 +142,16 @@ class CreateShareZip implements ShouldQueue
     }
     $resolved = realpath($sourcePath);
     if (!PathGuard::isWithin($sourcePath, $sharesRoot) || $resolved === realpath($sharesRoot)) {
-      Log::error('Refusing to remove share folder outside the shares root', ['share_id' => $this->share->id]);
+      Log::error('Refusing to remove share folder outside the shares root', ['share_id' => $share->id]);
       return;
     }
     // Hard-linked files (clones) only lose this share's link, not their data.
-    if (!$this->removeDirectory($sourcePath)) {
-      Log::warning('Could not remove share folder after zipping', ['share_id' => $this->share->id]);
+    if (!self::removeDirectory($sourcePath)) {
+      Log::warning('Could not remove share folder after zipping', ['share_id' => $share->id]);
     }
   }
 
-  private function removeDirectory($dir)
+  private static function removeDirectory($dir)
   {
     // Check for a link first: is_dir() follows links, and recursing into one
     // would delete files outside the share.
@@ -166,7 +172,7 @@ class CreateShareZip implements ShouldQueue
         continue;
       }
 
-      if (!$this->removeDirectory($dir . DIRECTORY_SEPARATOR . $item)) {
+      if (!self::removeDirectory($dir . DIRECTORY_SEPARATOR . $item)) {
         return false;
       }
     }

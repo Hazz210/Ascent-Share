@@ -199,6 +199,40 @@ class SharePreviewServiceTest extends TestCase
         $this->assertFileDoesNotExist($video . '.part');
     }
 
+    public function test_failure_clears_old_duration(): void
+    {
+        $source = $this->dir . '/x.mp4';
+        file_put_contents($source, random_bytes(1024));
+
+        $share = $this->makeShare();
+        $file = $this->makeFile($share, 'x.mp4', 'video/mp4');
+        $file->duration_seconds = 12.5;
+        $file->save();
+
+        $this->assertFalse((new SharePreviewService())->generate($share, $file, $source));
+        $this->assertNull($file->fresh()->duration_seconds);
+    }
+
+    public function test_stale_thumb_does_not_hide_a_failed_regeneration(): void
+    {
+        $share = $this->makeShare();
+        $file = $this->makeFile($share, 'IMG.heic', 'image/heic');
+        $service = new SharePreviewService();
+
+        // A thumb left over from an earlier run.
+        $thumb = $service->thumbPath($share, $file);
+        mkdir(dirname($thumb), 0755, true);
+        file_put_contents($thumb, 'stale');
+
+        // The HEIC converters fail quietly on this, writing nothing.
+        $broken = $this->dir . '/IMG.heic';
+        file_put_contents($broken, 'not a heic');
+
+        $this->assertFalse($service->generate($share, $file, $broken));
+        $this->assertSame('failed', $file->fresh()->preview_status);
+        $this->assertFileDoesNotExist($thumb);
+    }
+
     public function test_copy_and_delete_all(): void
     {
         $this->requireFfmpeg();

@@ -43,6 +43,17 @@ return [
             'after_commit' => false,
         ],
 
+        // Gallery previews (GenerateSharePreviews) run on their own worker so
+        // long video transcodes don't hold up the default queue.
+        'previews' => [
+            'driver' => env('PREVIEWS_QUEUE_DRIVER', 'database'),
+            'connection' => env('DB_QUEUE_CONNECTION'),
+            'table' => env('DB_QUEUE_TABLE', 'jobs'),
+            'queue' => 'previews',
+            'retry_after' => 86400,
+            'after_commit' => false,
+        ],
+
         'beanstalkd' => [
             'driver' => 'beanstalkd',
             'host' => env('BEANSTALKD_QUEUE_HOST', 'localhost'),

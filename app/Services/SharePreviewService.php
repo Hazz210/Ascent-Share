@@ -92,6 +92,7 @@ class SharePreviewService
 
         if (!$ok) {
             $this->deleteFor($share, $file);
+            $file->duration_seconds = null;
         }
 
         $file->preview_status = $ok ? 'ready' : 'failed';
@@ -173,6 +174,11 @@ class SharePreviewService
     {
         $dest = $this->thumbPath($share, $file);
         $this->ensureDir(dirname($dest));
+        // ThumbnailService reports success by checking that the thumb exists,
+        // so a stale one would hide a failed regeneration.
+        if (is_file($dest)) {
+            unlink($dest);
+        }
 
         return $this->thumbnails->generateThumbnailFromPath(
             $sourcePath,
