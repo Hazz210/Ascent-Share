@@ -267,4 +267,49 @@ class DownloadSelectedTest extends TestCase
         $this->postSelected($share, [$one->id, $two->id])->assertStatus(410);
         $this->assertSame(0, $share->fresh()->download_count);
     }
+
+    public function test_selected_zip_entries_cannot_escape_the_archive(): void
+    {
+        [$share, $files] = $this->makeShare([
+            ['', 'evil.txt', '../../evil.txt', 'evil-bytes'],
+            ['Day 1', 'x.jpg', '..\\..\\x.jpg', 'x-bytes'],
+            ['../../etc', 'y.jpg', '/etc/y.jpg', 'y-bytes'],
+            ['', 'dots.jpg', '..', 'dots-bytes'],
+        ]);
+
+        $response = $this->postSelected($share, array_map(fn ($f) => $f->id, $files));
+
+        $response->assertOk();
+        $entries = $this->zipEntries($response->streamedContent());
+        $this->assertCount(4, $entries);
+        foreach (array_keys($entries) as $name) {
+            $this->assertStringNotContainsString('..', $name);
+            $this->assertStringNotContainsString('\\', $name);
+            $this->assertStringStartsNotWith('/', $name);
+        }
+        $this->assertSame([
+            'evil.txt' => 'evil-bytes',
+            'Day 1/x.jpg' => 'x-bytes',
+            'etc/y.jpg' => 'y-bytes',
+            'dots.jpg' => 'dots-bytes',
+        ], $entries);
+    }
+
+    public function test_duplicate_entry_names_are_numbered_not_dropped(): void
+    {
+        [$share, $files] = $this->makeShare([
+            ['Day 1', 'img.jpg', 'IMG 1.jpg', 'first-bytes'],
+            ['Day 1', 'img_1.jpg', 'IMG 1.jpg', 'second-bytes'],
+            ['Day 1', 'img_2.jpg', 'IMG 1.jpg', 'third-bytes'],
+        ]);
+
+        $response = $this->postSelected($share, array_map(fn ($f) => $f->id, $files));
+
+        $response->assertOk();
+        $this->assertSame([
+            'Day 1/IMG 1.jpg' => 'first-bytes',
+            'Day 1/IMG 1 (2).jpg' => 'second-bytes',
+            'Day 1/IMG 1 (3).jpg' => 'third-bytes',
+        ], $this->zipEntries($response->streamedContent()));
+    }
 }

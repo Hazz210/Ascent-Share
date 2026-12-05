@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\File;
+use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpFoundation\HeaderUtils;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use ZipStream\CompressionMethod;
@@ -40,8 +41,7 @@ class ShareSelectionZipper
                 $zip->close();
                 return null;
             }
-            $entryName = $file->full_path ? $file->full_path . '/' . $file->display_name : $file->display_name;
-            $entries[$entryName] = $index;
+            $entries[$this->uniqueName($this->entryName($file), $entries)] = $index;
         }
 
         $zip->close();
@@ -57,6 +57,7 @@ class ShareSelectionZipper
         return new StreamedResponse(function () use ($zipPath, $entries) {
             $source = new \ZipArchive();
             if ($source->open($zipPath) !== true) {
+                Log::warning('Selection download: could not open share zip after counting', ['zip' => $zipPath]);
                 return;
             }
 
@@ -69,6 +70,7 @@ class ShareSelectionZipper
             foreach ($entries as $entryName => $index) {
                 $stream = $source->getStream($source->getNameIndex($index));
                 if (!$stream) {
+                    Log::warning('Selection download: skipped an entry that could not be read', ['zip' => $zipPath, 'entry' => $entryName]);
                     continue;
                 }
                 $out->addFileFromStream($entryName, $stream);
@@ -86,6 +88,57 @@ class ShareSelectionZipper
             ),
             'X-Accel-Buffering' => 'no',
         ]);
+    }
+
+    /**
+     * {full_path}/{display_name} made safe to extract: original_name comes
+     * from the uploading client, so it may hold "..", a leading "/" or "\".
+     * Folder segments that are empty, "." or ".." are dropped, and the name is
+     * reduced to its last segment, falling back to the stored name.
+     */
+    private function entryName(File $file): string
+    {
+        $folder = $this->segments((string) $file->full_path);
+        $base = $this->segments((string) $file->display_name);
+        if (!$base) {
+            $base = $this->segments((string) $file->name);
+        }
+
+        return implode('/', [...$folder, end($base) ?: 'file']);
+    }
+
+    /** @return string[] */
+    private function segments(string $path): array
+    {
+        $path = preg_replace('/[\x00-\x1f\x7f]/', '', str_replace('\\', '/', $path));
+
+        return array_values(array_filter(
+            explode('/', $path),
+            fn (string $segment) => !in_array(trim($segment), ['', '.', '..'], true)
+        ));
+    }
+
+    /**
+     * "name.ext", or "name (2).ext", "name (3).ext"... if that is taken, so
+     * two selected files with the same name both end up in the zip.
+     *
+     * @param array<string, int> $taken
+     */
+    private function uniqueName(string $entryName, array $taken): string
+    {
+        if (!isset($taken[$entryName])) {
+            return $entryName;
+        }
+
+        $dot = strrpos($entryName, '.');
+        $slash = strrpos($entryName, '/');
+        $hasExt = $dot !== false && $dot > ($slash === false ? 0 : $slash + 1);
+        $stem = $hasExt ? substr($entryName, 0, $dot) : $entryName;
+        $ext = $hasExt ? substr($entryName, $dot) : '';
+
+        for ($n = 2; isset($taken["{$stem} ({$n}){$ext}"]); $n++);
+
+        return "{$stem} ({$n}){$ext}";
     }
 
     private function asciiFallback(string $name): string
