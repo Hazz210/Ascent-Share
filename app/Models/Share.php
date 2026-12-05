@@ -8,6 +8,7 @@ use App\Models\Setting;
 use App\Mail\shareDeletedWarningMail;
 use App\Jobs\sendEmail;
 use App\Services\SettingsService;
+use App\Services\SharePreviewService;
 use App\Utils\PathGuard;
 use Illuminate\Support\Facades\Log;
 
@@ -300,17 +301,8 @@ class Share extends Model
         unlink($completePath . '.zip');
       }
 
-      // Clean thumbnail cache
-      $thumbCachePath = storage_path('app/shares/thumbs/' . $this->id);
-      if (is_dir($thumbCachePath)) {
-        $thumbFiles = glob($thumbCachePath . '/*');
-        foreach ($thumbFiles as $thumbFile) {
-          if (is_file($thumbFile)) {
-            unlink($thumbFile);
-          }
-        }
-        rmdir($thumbCachePath);
-      }
+      // Clean the thumbnail cache and gallery previews
+      app(SharePreviewService::class)->deleteAllFor($this);
 
       $this->status = 'deleted';
       $this->save();

@@ -47,5 +47,14 @@ for (const [key, value] of Object.entries(expected)) {
   if (entries[key] !== value) fail(`settingsToEntries sends ${key} as ${JSON.stringify(entries[key])}, expected ${JSON.stringify(value)}`)
 }
 
+// 4. iOS can need a second tap to start an inline video on autoplay alone, so
+//    the gallery must also call play() once the <video> is in the page.
+{
+  const gallery = readFileSync('resources/js/components/shareGallery.vue', 'utf8')
+  if (!/await nextTick\(\)[\s\S]{0,400}\.play\(\)/.test(gallery)) fail('shareGallery.vue does not call play() after nextTick')
+  if (!/\.catch\(\(\) => \{\}\)/.test(gallery)) fail('shareGallery.vue does not ignore a refused play()')
+  if (!/<video[^>]*\bautoplay\b/.test(gallery)) fail('shareGallery.vue <video> lost autoplay')
+}
+
 console.log(failed ? `${failed} failure(s)` : 'all frontend static checks passed')
 process.exit(failed ? 1 : 0)

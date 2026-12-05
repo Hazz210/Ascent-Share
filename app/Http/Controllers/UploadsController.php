@@ -13,6 +13,10 @@ use App\Models\ReverseShareInvite;
 use Carbon\Carbon;
 use App\Jobs\CreateShareZip;
 use App\Jobs\RecalculatePhysicalStorage;
+use App\Jobs\GenerateSharePreviews;
+use App\Services\SharePreviewService;
+use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Support\Facades\Cache;
 use App\Utils\PathGuard;
 use App\Mail\shareCreatedMail;
 use App\Jobs\sendEmail;
@@ -503,81 +507,101 @@ class UploadsController extends Controller
       return response()->json(['status' => 'error', 'message' => 'No files found for the uploads'], 400);
     }
 
-    // Shares zipped before 0.3.0 only kept the zip. The zip is rebuilt from
-    // the folder below, so put the existing files back in the folder first or
-    // they would drop out of the new zip.
-    if (!$share->restoreFolderFromZip()) {
-      return response()->json(['status' => 'error', 'message' => 'Some of this share\'s files are missing on disk'], 409);
+    // The previews job drops the folder once the zip holds everything, so
+    // hold its lock from restoring the folder until the stale zip is gone.
+    // CreateShareZip is dispatched after the lock is released: on a sync
+    // queue it would otherwise run the previews job while the lock is held.
+    $lock = Cache::lock(GenerateSharePreviews::lockName($share), GenerateSharePreviews::REQUEST_LOCK_SECONDS);
+    try {
+      $lock->block(GenerateSharePreviews::lockWaitSeconds());
+    } catch (LockTimeoutException $e) {
+      return response()->json(['status' => 'error', 'message' => 'This share is busy, please try again shortly'], 409);
     }
 
-    $completePath = storage_path('app/shares/' . $share->path);
-    if (!is_dir($completePath)) {
-      mkdir($completePath, 0750, true);
-    }
-
-    $uploadIdToFile = $this->buildUploadIdToFileMap($sessions, $files);
-
-    foreach ($files as $file) {
-      $originalPath = $this->resolveOriginalPath($file, $isBundleUpload, $sessions, $uploadIdToFile, $request->filePaths ?? []);
-      $originalPath = $this->sanitizePath($originalPath);
-
-      $destPath = rtrim($completePath . '/' . $originalPath, '/');
-      if (!is_dir($destPath)) mkdir($destPath, 0750, true);
-
-      if (!PathGuard::isWithin($destPath, $completePath)) {
-        Log::warning('Path traversal attempt in addFilesToShare', ['user_id' => $user->id, 'path' => $originalPath]);
-        continue;
+    try {
+      // Shares zipped before 0.3.0 only kept the zip. The zip is rebuilt from
+      // the folder below, so put the existing files back in the folder first or
+      // they would drop out of the new zip.
+      if (!$share->restoreFolderFromZip()) {
+        return response()->json(['status' => 'error', 'message' => 'Some of this share\'s files are missing on disk'], 409);
       }
 
-      $sourcePath = storage_path('app/' . $file->temp_path);
-      $destFile   = $destPath . '/' . $file->name;
-
-      // A file with the same name and folder replaces the old one. Remove the
-      // old directory entry first: if a clone hard-links it, writing through
-      // it (copy() below truncates) would change the clone's file too.
-      if (file_exists($destFile) || is_link($destFile)) {
-        unlink($destFile);
-        $share->files()
-          ->where('name', $file->name)
-          ->where(function ($q) use ($originalPath) {
-            $originalPath ? $q->where('full_path', $originalPath) : $q->whereNull('full_path')->orWhere('full_path', '');
-          })
-          ->where('id', '!=', $file->id)
-          ->delete();
+      $completePath = storage_path('app/shares/' . $share->path);
+      if (!is_dir($completePath)) {
+        mkdir($completePath, 0750, true);
       }
 
-      if (file_exists($sourcePath)) {
-        if (!rename($sourcePath, $destFile)) {
-          if (copy($sourcePath, $destFile)) unlink($sourcePath);
+      $uploadIdToFile = $this->buildUploadIdToFileMap($sessions, $files);
+      $previews       = app(SharePreviewService::class);
+
+      foreach ($files as $file) {
+        $originalPath = $this->resolveOriginalPath($file, $isBundleUpload, $sessions, $uploadIdToFile, $request->filePaths ?? []);
+        $originalPath = $this->sanitizePath($originalPath);
+
+        $destPath = rtrim($completePath . '/' . $originalPath, '/');
+        if (!is_dir($destPath)) mkdir($destPath, 0750, true);
+
+        if (!PathGuard::isWithin($destPath, $completePath)) {
+          Log::warning('Path traversal attempt in addFilesToShare', ['user_id' => $user->id, 'path' => $originalPath]);
+          continue;
         }
-      }
-      if (!$isBundleUpload) {
-        $infoPath = $sourcePath . '.info';
-        if (file_exists($infoPath)) unlink($infoPath);
+
+        $sourcePath = storage_path('app/' . $file->temp_path);
+        $destFile   = $destPath . '/' . $file->name;
+
+        // A file with the same name and folder replaces the old one. Remove the
+        // old directory entry first: if a clone hard-links it, writing through
+        // it (copy() below truncates) would change the clone's file too.
+        if (file_exists($destFile) || is_link($destFile)) {
+          unlink($destFile);
+          $replaced = $share->files()
+            ->where('name', $file->name)
+            ->where(function ($q) use ($originalPath) {
+              $originalPath ? $q->where('full_path', $originalPath) : $q->whereNull('full_path')->orWhere('full_path', '');
+            })
+            ->where('id', '!=', $file->id)
+            ->get();
+          foreach ($replaced as $old) {
+            $previews->deleteFor($share, $old);
+            $old->delete();
+          }
+        }
+
+        if (file_exists($sourcePath)) {
+          if (!rename($sourcePath, $destFile)) {
+            if (copy($sourcePath, $destFile)) unlink($sourcePath);
+          }
+        }
+        if (!$isBundleUpload) {
+          $infoPath = $sourcePath . '.info';
+          if (file_exists($infoPath)) unlink($infoPath);
+        }
+
+        $file->share_id  = $share->id;
+        $file->full_path = $originalPath ?: null;
+        $file->temp_path = null;
+        $file->save();
       }
 
-      $file->share_id  = $share->id;
-      $file->full_path = $originalPath ?: null;
-      $file->temp_path = null;
-      $file->save();
+      foreach ($sessions as $session) {
+        if ($session->is_bundle) {
+          $extractDir = storage_path('app/uploads/' . $session->upload_id . '_extracted');
+          if (is_dir($extractDir)) $this->recursiveDelete($extractDir);
+        }
+        $session->delete();
+      }
+
+      // Delete stale zip so CreateShareZip rebuilds it
+      $zipPath = storage_path('app/shares/' . $share->path . '.zip');
+      if (file_exists($zipPath)) unlink($zipPath);
+
+      $share->size       = $share->files()->sum('size');
+      $share->file_count = $share->files()->count();
+      $share->status     = 'pending';
+      $share->save();
+    } finally {
+      $lock->release();
     }
-
-    foreach ($sessions as $session) {
-      if ($session->is_bundle) {
-        $extractDir = storage_path('app/uploads/' . $session->upload_id . '_extracted');
-        if (is_dir($extractDir)) $this->recursiveDelete($extractDir);
-      }
-      $session->delete();
-    }
-
-    // Delete stale zip so CreateShareZip rebuilds it
-    $zipPath = storage_path('app/shares/' . $share->path . '.zip');
-    if (file_exists($zipPath)) unlink($zipPath);
-
-    $share->size       = $share->files()->sum('size');
-    $share->file_count = $share->files()->count();
-    $share->status     = 'pending';
-    $share->save();
 
     CreateShareZip::dispatch($share);
 
@@ -643,6 +667,7 @@ class UploadsController extends Controller
     $shareDirPath = storage_path('app/shares/' . $share->path);
     $oldFileFull  = PathGuard::singleShareFile($shareDirPath, $oldFile->full_path, $oldFile->name);
     if ($oldFileFull) unlink($oldFileFull);
+    app(SharePreviewService::class)->deleteFor($share, $oldFile);
     $oldFile->delete();
 
     // Move new file into share directory root. Unlink anything already at
@@ -674,6 +699,7 @@ class UploadsController extends Controller
     }
     $share->save();
 
+    GenerateSharePreviews::dispatchFor($share);
     RecalculatePhysicalStorage::dispatch();
 
     return response()->json(['status' => 'success', 'message' => 'File replaced', 'data' => ['share' => $share->fresh(['files'])]]);

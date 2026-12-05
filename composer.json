@@ -17,6 +17,7 @@
         "laravel/sanctum": "^4.0",
         "laravel/socialite": "^5.18",
         "laravel/tinker": "^3.0",
+        "maennchen/zipstream-php": "^3",
         "php-open-source-saver/jwt-auth": "^2.8",
         "rcrowe/twigbridge": "^0.14.8",
         "socialiteproviders/authentik": "^5.2",

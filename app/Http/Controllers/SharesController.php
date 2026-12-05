@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\ChecksShareAccess;
 use App\Support\SharePasswords;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -16,6 +17,11 @@ use App\Models\Download;
 use App\Mail\shareDownloadedMail;
 use App\Jobs\sendEmail;
 use App\Jobs\CreateShareZip;
+use App\Services\SharePreviewService;
+use App\Services\ShareSelectionZipper;
+use App\Jobs\GenerateSharePreviews;
+use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Support\Facades\Cache;
 use App\Services\SettingsService;
 use App\Services\PatternGenerator;
 use App\Jobs\cleanSpecificShares;
@@ -26,6 +32,8 @@ use Illuminate\Support\Facades\Validator;
 
 class SharesController extends Controller
 {
+  use ChecksShareAccess;
+
   /**
    * Symfony's Content-Disposition filename cannot contain "/" or "\".
    * Also strip basic header-breaking characters.
@@ -130,6 +138,19 @@ class SharesController extends Controller
 
   private function formatSharePublic(Share $share)
   {
+    $files = $share->files->map(function ($file) use ($share) {
+      return [
+        'id' => $file->id,
+        'name' => $file->display_name, // Show original filename to users
+        'size' => $file->size,
+        'type' => $file->type,
+        'full_path' => $file->full_path,
+        'created_at' => $file->created_at,
+        'updated_at' => $file->updated_at,
+        'preview' => ShareGalleryController::previewPayload($share, $file),
+      ];
+    });
+
     return [
       'id' => $share->id,
       'name' => $share->name,
@@ -139,17 +160,8 @@ class SharesController extends Controller
       'download_count' => $share->download_count,
       'size' => $share->size,
       'file_count' => $share->file_count,
-      'files' => $share->files->map(function ($file) {
-        return [
-          'id' => $file->id,
-          'name' => $file->display_name, // Show original filename to users
-          'size' => $file->size,
-          'type' => $file->type,
-          'full_path' => $file->full_path,
-          'created_at' => $file->created_at,
-          'updated_at' => $file->updated_at
-        ];
-      }),
+      'files' => $files,
+      'has_gallery' => $files->contains(fn ($file) => $file['preview'] !== null && $file['preview']['status'] !== 'none'),
       'user' => [
         'name' => $share->user ? $share->user->name : 'Guest User',
       ],
@@ -187,31 +199,6 @@ class SharesController extends Controller
     }
 
     return false;
-  }
-
-  private function checkShareAccess(Share $share)
-  {
-    if (!$share->public) {
-      //get token from cookie
-      $refreshToken = request()->cookie('refresh_token');
-
-      if (!$refreshToken) {
-        return false;
-      }
-      $user = Auth::setToken($refreshToken)->user();
-
-
-      if (!$user) {
-        return false;
-      }
-      $allowedUser = $share->invite->user;
-      if ($user && $allowedUser && $allowedUser->id == $user->id) {
-        return true;
-      } else {
-        return false;
-      }
-    }
-    return true;
   }
 
   public function download($shareId)
@@ -470,6 +457,83 @@ class SharesController extends Controller
       'Content-Length' => $fileSize,
       'X-Accel-Buffering' => 'no', // Disable proxy buffering for streaming
     ]);
+  }
+
+  /**
+   * Download the files ticked in the gallery: one file as itself, several as
+   * one streamed zip. Either way it is exactly one counted download, and a
+   * rejected request counts nothing.
+   */
+  public function downloadSelected(Request $request, string $shareId)
+  {
+    $share = Share::where('long_id', $shareId)->with('files')->first();
+    if (!$share || $share->isGone()) {
+      return response()->json(['error' => 'Share not found'], 404);
+    }
+
+    if ($share->password) {
+      $password = $request->input('password');
+      if (!$password) {
+        return response()->json(['error' => 'Password required'], 401);
+      }
+      if (SharePasswords::tooManyAttempts($share)) {
+        return response()->json(['error' => 'Too many wrong passwords. Please try again later.'], 429)
+          ->header('Retry-After', SharePasswords::retryAfter($share));
+      }
+      if (!SharePasswords::check($share, (string) $password)) {
+        return response()->json(['error' => 'Invalid password'], 401);
+      }
+    }
+
+    if ($share->isPastExpiry()) {
+      return response()->json(['error' => 'Share expired'], 410);
+    }
+
+    if ($share->download_limit != null && $share->download_count >= $share->download_limit) {
+      return response()->json(['error' => 'Download limit reached'], 410);
+    }
+
+    if (!$this->checkShareAccess($share)) {
+      return response()->json(['error' => 'Access denied'], 403);
+    }
+
+    $validator = Validator::make($request->all(), [
+      'files' => 'required|array|min:1',
+      'files.*' => 'required|integer',
+    ]);
+    $ids = $validator->fails() ? [] : array_unique(array_map('intval', $request->input('files')));
+    $selected = $share->files->whereIn('id', $ids)->values();
+    if (!$ids || $selected->count() !== count($ids)) {
+      return response()->json(['error' => 'Select files from this share'], 422);
+    }
+
+    if ($selected->count() === 1) {
+      // downloadFile urldecodes its path, so encode it to survive names with % or +
+      $file = $selected->first();
+      $path = $file->full_path ? $file->full_path . '/' . $file->display_name : $file->display_name;
+      return $this->downloadFile($shareId, rawurlencode($path));
+    }
+
+    if ($share->status !== 'ready') {
+      return response()->json(['error' => 'Share is not ready'], 400);
+    }
+
+    $zipPath = storage_path('app/shares/' . $share->path) . '.zip';
+    $zipper = app(ShareSelectionZipper::class);
+    $entries = file_exists($zipPath) ? $zipper->locate($zipPath, $selected) : null;
+    if ($entries === null) {
+      return response()->json(['error' => 'File not found in archive'], 404);
+    }
+
+    if (!$this->createDownloadRecord($share)) {
+      return response()->json(['error' => 'Download limit reached'], 410);
+    }
+
+    return $zipper->response(
+      $zipPath,
+      $entries,
+      $this->sanitizeDownloadFilename($share->name ?? '', 'share') . '-selection.zip'
+    );
   }
 
   public function myShares(Request $request)
@@ -1088,97 +1152,125 @@ class SharesController extends Controller
       return response()->json(['status' => 'error', 'message' => 'Validation failed', 'data' => ['errors' => $validator->errors()]], 422);
     }
 
-    // A zipped multi-file share keeps only its zip on disk, and the clone's
-    // zip would be identical, so hard-link it and skip the loose files. Any
-    // other share is cloned file by file from its folder.
-    $originalFiles = $share->files()->get();
-    $sourceZip     = storage_path('app/shares/' . trim((string) $share->path, '/') . '.zip');
-    $linkZip       = $originalFiles->count() > 1 && is_file($sourceZip) && !is_link($sourceZip);
-
-    if (!$linkZip && !$share->restoreFolderFromZip()) {
-      return response()->json(['status' => 'error', 'message' => 'Some of this share\'s files are missing on disk'], 409);
+    // Hold the previews lock while reading the folder, so the previews job
+    // can't drop it underneath us. The zip job runs after it is released:
+    // on a sync queue it runs the previews job inline, which needs the lock.
+    $lock = Cache::lock(GenerateSharePreviews::lockName($share), GenerateSharePreviews::REQUEST_LOCK_SECONDS);
+    try {
+      $lock->block(GenerateSharePreviews::lockWaitSeconds());
+    } catch (LockTimeoutException $e) {
+      return response()->json(['status' => 'error', 'message' => 'This share is busy, please try again shortly'], 409);
     }
 
-    $name      = $request->input('name') ?: $share->name;
-    $longId    = $this->generateLongId();
-    $clonePath = $user->id . '/' . $longId;
+    try {
+      // A zipped multi-file share keeps only its zip on disk, and the clone's
+      // zip would be identical, so hard-link it and skip the loose files. Any
+      // other share is cloned file by file from its folder, as is one with
+      // photos or videos still missing previews, so the clone's zip job can
+      // make them from the folder.
+      $originalFiles = $share->files()->get();
+      $sourceZip     = storage_path('app/shares/' . trim((string) $share->path, '/') . '.zip');
+      $previews      = app(SharePreviewService::class);
+      $zipped        = $originalFiles->count() > 1 && is_file($sourceZip) && !is_link($sourceZip);
+      $linkZip       = $zipped
+        && $originalFiles->every(fn (File $file) => $file->preview_status === 'ready' || $previews->kindFor($file) === null);
 
-    $clone = Share::create([
-      'user_id'        => $user->id,
-      'name'           => $name,
-      'description'    => $share->description,
-      'path'           => $clonePath,
-      'long_id'        => $longId,
-      'size'           => 0,
-      'file_count'     => 0,
-      'status'         => 'pending',
-      'expires_at'     => $share->expires_at,
-      'require_email'  => $share->require_email,
-      'download_limit' => $share->download_limit,
-      'password'       => $share->password,
-    ]);
-
-    $cloneDir = storage_path('app/shares/' . $clonePath);
-
-    if ($linkZip) {
-      if (!is_dir(dirname($cloneDir))) {
-        mkdir(dirname($cloneDir), 0750, true);
+      if (!$linkZip && !$share->restoreFolderFromZip()) {
+        return response()->json(['status' => 'error', 'message' => 'Some of this share\'s files are missing on disk'], 409);
       }
-      // Fall back to a copy when the filesystem can't link.
-      if (!@link($sourceZip, $cloneDir . '.zip') && !copy($sourceZip, $cloneDir . '.zip')) {
-        $clone->delete();
-        return response()->json(['status' => 'error', 'message' => 'Could not copy the share\'s files'], 500);
-      }
-    } elseif (!is_dir($cloneDir)) {
-      mkdir($cloneDir, 0750, true);
-    }
 
-    $sourceDir     = storage_path('app/shares/' . $share->path);
-    $totalSize     = 0;
+      $name      = $request->input('name') ?: $share->name;
+      $longId    = $this->generateLongId();
+      $clonePath = $user->id . '/' . $longId;
 
-    foreach ($originalFiles as $file) {
+      $clone = Share::create([
+        'user_id'        => $user->id,
+        'name'           => $name,
+        'description'    => $share->description,
+        'path'           => $clonePath,
+        'long_id'        => $longId,
+        'size'           => 0,
+        'file_count'     => 0,
+        'status'         => 'pending',
+        'expires_at'     => $share->expires_at,
+        'require_email'  => $share->require_email,
+        'download_limit' => $share->download_limit,
+        'password'       => $share->password,
+      ]);
+
+      $cloneDir = storage_path('app/shares/' . $clonePath);
+
       if ($linkZip) {
-        $this->cloneFileRow($file, $clone);
-        $totalSize += $file->size;
-        continue;
-      }
-
-      // Same lookup the download uses: the file must exist and resolve inside
-      // the original share's folder.
-      $sourcePath = PathGuard::singleShareFile($sourceDir, $file->full_path, $file->name);
-
-      $destSubdir = trim((string) $file->full_path, '/');
-      $destDir    = $cloneDir . ($destSubdir !== '' ? '/' . $destSubdir : '');
-
-      if (!is_dir($destDir)) {
-        mkdir($destDir, 0750, true);
-      }
-
-      $destFile = $destDir . '/' . $file->name;
-
-      if ($sourcePath && PathGuard::isWithin($destDir, $cloneDir) && !file_exists($destFile)) {
-        // Hard link so the clone costs no extra space. Deleting either share
-        // later only removes its own link. Fall back to a copy when the
-        // filesystem can't link (different devices, some network mounts).
-        if (!@link($sourcePath, $destFile)) {
-          copy($sourcePath, $destFile);
+        if (!is_dir(dirname($cloneDir))) {
+          mkdir(dirname($cloneDir), 0750, true);
         }
+        // Fall back to a copy when the filesystem can't link.
+        if (!@link($sourceZip, $cloneDir . '.zip') && !copy($sourceZip, $cloneDir . '.zip')) {
+          $clone->delete();
+          return response()->json(['status' => 'error', 'message' => 'Could not copy the share\'s files'], 500);
+        }
+      } elseif (!is_dir($cloneDir)) {
+        mkdir($cloneDir, 0750, true);
       }
 
-      $this->cloneFileRow($file, $clone);
+      $sourceDir     = storage_path('app/shares/' . $share->path);
+      $totalSize     = 0;
+      $idMap         = [];
 
-      $totalSize += $file->size;
-    }
+      foreach ($originalFiles as $file) {
+        if ($linkZip) {
+          $idMap[$file->id] = $this->cloneFileRow($file, $clone)->id;
+          $totalSize += $file->size;
+          continue;
+        }
 
-    $clone->size       = $totalSize;
-    $clone->file_count = $originalFiles->count();
-    if ($linkZip) {
-      $clone->status = 'ready';
+        // Same lookup the download uses: the file must exist and resolve inside
+        // the original share's folder.
+        $sourcePath = PathGuard::singleShareFile($sourceDir, $file->full_path, $file->name);
+
+        $destSubdir = trim((string) $file->full_path, '/');
+        $destDir    = $cloneDir . ($destSubdir !== '' ? '/' . $destSubdir : '');
+
+        if (!is_dir($destDir)) {
+          mkdir($destDir, 0750, true);
+        }
+
+        $destFile = $destDir . '/' . $file->name;
+
+        if ($sourcePath && PathGuard::isWithin($destDir, $cloneDir) && !file_exists($destFile)) {
+          // Hard link so the clone costs no extra space. Deleting either share
+          // later only removes its own link. Fall back to a copy when the
+          // filesystem can't link (different devices, some network mounts).
+          if (!@link($sourcePath, $destFile)) {
+            copy($sourcePath, $destFile);
+          }
+        }
+
+        $idMap[$file->id] = $this->cloneFileRow($file, $clone)->id;
+
+        $totalSize += $file->size;
+      }
+
+      $clone->size       = $totalSize;
+      $clone->file_count = $originalFiles->count();
+      if ($linkZip) {
+        $clone->status = 'ready';
+      }
+      $clone->save();
+
+      // Copy the previews before the zip job, which queues any still missing.
+      $previews->copyAll($share, $clone, $idMap);
+    } finally {
+      $lock->release();
     }
-    $clone->save();
 
     if (!$linkZip) {
       CreateShareZip::dispatch($clone);
+    }
+    if ($zipped && !$linkZip) {
+      // The original's folder was restored for this clone. Its preview job
+      // makes the previews it was missing, then drops the folder again.
+      GenerateSharePreviews::dispatchFor($share);
     }
     RecalculatePhysicalStorage::dispatch();
 
@@ -1188,9 +1280,9 @@ class SharesController extends Controller
     ]);
   }
 
-  private function cloneFileRow(File $file, Share $clone): void
+  private function cloneFileRow(File $file, Share $clone): File
   {
-    File::create([
+    return File::create([
       'name'          => $file->name,
       'original_name' => $file->original_name,
       'size'          => $file->size,
@@ -1199,6 +1291,10 @@ class SharesController extends Controller
       'share_id'      => $clone->id,
       'temp_path'     => null,
       'storage_id'    => $file->storage_id,
+      // A pending preview belongs to the original's job, which won't make
+      // one for the clone, so the clone starts without it.
+      'preview_status'   => $file->preview_status === 'pending' ? 'none' : $file->preview_status,
+      'duration_seconds' => $file->duration_seconds,
     ]);
   }
 }

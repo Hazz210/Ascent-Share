@@ -7,6 +7,7 @@ import { domError } from '../domData'
 import { useToast } from 'vue-toastification'
 import { useTranslate } from '@tolgee/vue'
 import DirectoryItem from './directory-item.vue'
+import ShareGallery from './shareGallery.vue'
 
 const { t } = useTranslate()
 
@@ -67,8 +68,9 @@ const pollStatus = async () => {
   try {
     const updated = await getShare(props.downloadShareCode, password.value || null)
     if (updated.status !== 'pending') {
-      share.value = updated
+      share.value = keepUnchangedPreviews(updated)
       stopPendingMode()
+      syncPreviewPolling()
       if (updated.status === 'ready') {
         toast.success(t.value('share.processing.ready_toast'))
       }
@@ -105,8 +107,60 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  unmounted = true
   stopPendingMode()
+  stopPreviewPolling()
 })
+
+// ── Gallery previews still being made ───────────────────────────────────────
+// Poll every 15s while any preview is pending. Only files whose preview status
+// changed are swapped in, so thumbnails that are already showing keep their
+// URLs and don't reload on every poll.
+let previewPollInterval = null
+let unmounted = false
+
+const hasPendingPreviews = (s) =>
+  !!s && !s.locked && !!s.files?.some((f) => f.preview?.status === 'pending')
+
+const stopPreviewPolling = () => {
+  clearInterval(previewPollInterval)
+  previewPollInterval = null
+}
+
+const syncPreviewPolling = () => {
+  if (unmounted || !hasPendingPreviews(share.value)) {
+    stopPreviewPolling()
+  } else if (!previewPollInterval) {
+    previewPollInterval = setInterval(pollPreviews, 15000)
+  }
+}
+
+// The new share, but with the current file objects kept wherever the preview
+// status hasn't changed (fresh signed URLs would make the browser refetch).
+const keepUnchangedPreviews = (updated) => {
+  const current = new Map((share.value?.files ?? []).map((f) => [f.id, f]))
+  return {
+    ...updated,
+    files: (updated.files ?? []).map((next) => {
+      const file = current.get(next.id)
+      return file && file.preview?.status === next.preview?.status ? file : next
+    })
+  }
+}
+
+const pollPreviews = async () => {
+  try {
+    const updated = await getShare(props.downloadShareCode, password.value || null)
+    // A poll still in flight at unmount must not touch state or restart polling
+    if (unmounted) return
+    if (share.value && !updated.locked) {
+      share.value = keepUnchangedPreviews(updated)
+    }
+  } catch (_) {
+    // ignore transient poll errors
+  }
+  if (!unmounted) syncPreviewPolling()
+}
 
 const showShare = (loaded) => {
   share.value = loaded
@@ -114,6 +168,7 @@ const showShare = (loaded) => {
   if (loaded.status === 'pending') {
     startPendingMode()
   }
+  syncPreviewPolling()
 }
 
 const fetchShare = async () => {
@@ -207,6 +262,21 @@ const downloadPasswordProtectedFiles = () => {
   setTimeout(() => document.body.removeChild(form), 0)
 }
 
+const isGallery = computed(() => !!share.value?.has_gallery && !share.value.locked)
+
+const galleryProps = computed(() => ({
+  share: share.value,
+  shareCode: props.downloadShareCode,
+  password: share.value?.password_protected ? password.value : ''
+}))
+
+// Renders its slot as is: the non-gallery page, in its usual order
+const Passthrough = (_, { slots }) => slots.default?.()
+
+const downloadAll = () => {
+  share.value.password_protected ? downloadPasswordProtectedFiles() : downloadFiles()
+}
+
 const filesByDirectory = computed(() => {
   const files = share?.value?.files
   const structure = {}
@@ -257,7 +327,7 @@ const filesByDirectory = computed(() => {
 </script>
 
 <template>
-  <div class="download-panel-content">
+  <div class="download-panel-content" :class="{ 'download-panel-content--gallery': isGallery }">
     <template v-if="share && share.locked">
       <h1 class="share-name">
         <Lock />
@@ -283,6 +353,15 @@ const filesByDirectory = computed(() => {
       </div>
     </template>
     <template v-else-if="share">
+      <!-- Gallery: ShareGallery renders its header, chips and grid, with this
+           content (only the banners and message) between the chips and the
+           grid. Otherwise Passthrough renders all of it in place, as before. -->
+      <component
+        :is="isGallery ? ShareGallery : Passthrough"
+        v-bind="isGallery ? galleryProps : {}"
+        v-on="isGallery ? { 'download-all': downloadAll } : {}"
+      >
+      <template v-if="!isGallery">
       <h1 class="share-name">
         <Boxes />
         {{ share.name }}
@@ -305,6 +384,7 @@ const filesByDirectory = computed(() => {
           })
         }}
       </div>
+      </template>
       <!-- Pending: zip is being built -->
       <div class="processing-banner" v-if="shareIsPending">
         <div class="processing-banner-header">
@@ -331,7 +411,7 @@ const filesByDirectory = computed(() => {
         <p class="processing-eta">{{ $t('share.processing.failed_message') }}</p>
       </div>
 
-      <div class="share-files-list">
+      <div class="share-files-list" v-if="!isGallery">
         <directory-item
           :structure="filesByDirectory"
           :is-root="true"
@@ -347,6 +427,7 @@ const filesByDirectory = computed(() => {
           {{ share.description }}
         </div>
       </div>
+      <template v-if="!isGallery">
       <div class="download-button-container mt-3" v-if="!share.password_protected">
         <button
           class="download-button"
@@ -370,6 +451,8 @@ const filesByDirectory = computed(() => {
           {{ $t('download.files', 'Download {value} files', { value: share.file_count }) }}
         </button>
       </div>
+      </template>
+      </component>
     </template>
     <template v-else>
       <template v-if="shareExpired">

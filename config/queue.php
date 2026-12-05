@@ -43,6 +43,29 @@ return [
             'after_commit' => false,
         ],
 
+        // Gallery previews (GenerateSharePreviews) run on their own worker so
+        // long video transcodes don't hold up the default queue.
+        'previews' => [
+            'driver' => env('PREVIEWS_QUEUE_DRIVER', 'database'),
+            'connection' => env('DB_QUEUE_CONNECTION'),
+            'table' => env('DB_QUEUE_TABLE', 'jobs'),
+            'queue' => 'previews',
+            // A job is retried this long after a worker stopped mid-run (a
+            // container restart, say). This is safe with the single previews
+            // worker (supervisor numprocs=1): a job only runs when that worker
+            // picks it up, so a retry can't overlap a run still in progress
+            // unless one run outlasts this window, and the job only works on
+            // files still marked pending, so a retry resumes where it stopped
+            // rather than redoing finished previews. Keep it above the longest
+            // transcode a share's single video should take.
+            'retry_after' => 7200,
+            'after_commit' => false,
+            // Seconds to wait for a share's previews lock (GenerateSharePreviews::lockName).
+            'lock_wait' => 30,
+            // ffmpeg threads per video transcode; the host is shared.
+            'ffmpeg_threads' => (int) env('PREVIEW_FFMPEG_THREADS', 4),
+        ],
+
         'beanstalkd' => [
             'driver' => 'beanstalkd',
             'host' => env('BEANSTALKD_QUEUE_HOST', 'localhost'),
