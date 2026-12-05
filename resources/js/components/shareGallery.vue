@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, nextTick } from 'vue'
 import { niceFileSize, timeUntilExpiration, getApiUrl } from '../utils'
 import { Boxes, Check, Play, Loader2, FileImage, FileVideo, FileIcon } from 'lucide-vue-next'
 
@@ -67,10 +67,33 @@ const playingId = ref(null)
 const isPlayableVideo = (file) =>
   file.preview?.kind === 'video' && file.preview.status === 'ready' && file.preview.video_url
 
+// The <video> that is showing, set by its template ref
+let playingVideo = null
+const setPlayingVideo = (el) => {
+  playingVideo = el
+}
+
+const playVideo = async (file) => {
+  playingId.value = file.id
+  await nextTick()
+  // autoplay alone can need a second tap on iOS. Calling play() straight
+  // after the swap is still part of the tap, so it starts first time. If the
+  // browser refuses, the controls are there to start it by hand.
+  const video = playingVideo
+  if (video && typeof video.play === 'function') {
+    try {
+      const started = video.play()
+      if (started && typeof started.catch === 'function') started.catch(() => {})
+    } catch {
+      // Ignored: see above
+    }
+  }
+}
+
 const onTileClick = (file) => {
   if (file.preview.kind === 'video') {
     // Videos play on a body click; their tick is the only way to select them
-    if (isPlayableVideo(file)) playingId.value = file.id
+    if (isPlayableVideo(file) && playingId.value !== file.id) playVideo(file)
     return
   }
   // Photos do nothing on click until something is selected
@@ -189,6 +212,7 @@ const onDownload = () => {
         >
           <video
             v-if="playingId === file.id && isPlayableVideo(file)"
+            :ref="setPlayingVideo"
             :src="mediaUrl(file.preview.video_url)"
             controls
             playsinline
