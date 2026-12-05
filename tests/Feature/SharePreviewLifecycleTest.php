@@ -277,6 +277,59 @@ class SharePreviewLifecycleTest extends TestCase
         }
     }
 
+    public function test_clone_makes_previews_the_original_has_not_finished(): void
+    {
+        $owner = User::factory()->create();
+        $share = $this->makeShare($owner, [
+            'a.jpg' => [$this->jpeg(10), 'image/jpeg'],
+            'b.jpg' => [$this->jpeg(20), 'image/jpeg'],
+        ]);
+        (new CreateShareZip($share))->handle();
+        $this->assertDirectoryDoesNotExist($this->folder($share));
+        // b.jpg's preview is still being made for the original.
+        $service = app(SharePreviewService::class);
+        $pending = $share->files()->where('name', 'b.jpg')->first();
+        unlink($service->thumbPath($share, $pending));
+        $pending->update(['preview_status' => 'pending']);
+
+        $response = $this->actingAs($owner, 'sanctum')
+            ->postJson("/api/shares/{$share->id}/clone")
+            ->assertOk();
+
+        $clone = Share::findOrFail($response->json('data.share.id'));
+        $this->shares[] = $clone;
+        $this->assertSame('ready', $clone->status);
+        $this->assertSame(['a.jpg' => 'ready', 'b.jpg' => 'ready'], $this->statuses($clone));
+        foreach ($clone->files as $file) {
+            $this->assertFileExists($service->thumbPath($clone, $file));
+        }
+        $this->assertFileExists($this->folder($clone) . '.zip');
+        // The original's folder, restored for the clone, is dropped again
+        // once its own missing preview is made.
+        $this->assertSame(['a.jpg' => 'ready', 'b.jpg' => 'ready'], $this->statuses($share));
+        $this->assertDirectoryDoesNotExist($this->folder($share));
+    }
+
+    public function test_clone_waits_for_the_previews_lock(): void
+    {
+        $owner = User::factory()->create();
+        $share = $this->makeShare($owner, [
+            'a.jpg' => [$this->jpeg(10), 'image/jpeg'],
+            'b.jpg' => [$this->jpeg(20), 'image/jpeg'],
+        ]);
+        (new CreateShareZip($share))->handle();
+        $lock = Cache::lock(GenerateSharePreviews::lockName($share), 60);
+        $this->assertTrue($lock->get());
+        config(['queue.connections.previews.lock_wait' => 0]);
+
+        $this->actingAs($owner, 'sanctum')
+            ->postJson("/api/shares/{$share->id}/clone")
+            ->assertStatus(409);
+
+        $this->assertSame(1, Share::count());
+        $lock->release();
+    }
+
     public function test_clean_files_removes_previews(): void
     {
         $share = $this->makeShare(User::factory()->create(), [

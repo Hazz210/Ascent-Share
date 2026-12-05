@@ -266,7 +266,7 @@ class GenerateSharePreviewsTest extends TestCase
         $this->assertDirectoryExists($this->folder($share));
     }
 
-    public function test_job_is_released_while_the_lock_is_held(): void
+    public function test_job_generates_but_keeps_folder_while_the_lock_is_held(): void
     {
         Queue::fake();
         $share = $this->makeShare([
@@ -275,14 +275,19 @@ class GenerateSharePreviewsTest extends TestCase
         ]);
         (new CreateShareZip($share))->handle();
 
-        $lock = Cache::lock('share-previews:' . $share->id, 60);
+        $lock = Cache::lock(GenerateSharePreviews::lockName($share), 60);
         $this->assertTrue($lock->get());
 
+        config(['queue.connections.previews.lock_wait' => 0]);
         $job = (new GenerateSharePreviews($share->fresh()))->withFakeQueueInteractions();
         $job->handle(app(SharePreviewService::class));
 
-        $job->assertReleased(60);
-        $this->assertSame(['a.jpg' => 'pending', 'b.jpg' => 'pending'], $this->statuses($share));
+        $job->assertNotReleased();
+        $service = app(SharePreviewService::class);
+        foreach ($share->files as $file) {
+            $this->assertFileExists($service->thumbPath($share, $file));
+        }
+        $this->assertSame(['a.jpg' => 'ready', 'b.jpg' => 'ready'], $this->statuses($share));
         $this->assertDirectoryExists($this->folder($share));
         $lock->release();
     }
@@ -295,9 +300,10 @@ class GenerateSharePreviewsTest extends TestCase
         $this->assertSame(1, $job->tries);
         $this->assertSame('previews', $job->connection);
         $this->assertSame('previews', $job->queue);
-        // A lock-held release must survive the next pickup despite tries = 1.
-        $this->assertGreaterThan(now()->getTimestamp(), $job->retryUntil()->getTimestamp());
-        $this->assertSame(1, $job->maxExceptions);
+        // The lock only guards the folder delete, so the job never releases
+        // itself and needs no retry window.
+        $this->assertFalse(method_exists($job, 'retryUntil'));
+        $this->assertSame(30, GenerateSharePreviews::lockWaitSeconds());
     }
 
     public function test_failed_marks_pending_files_failed_and_removes_folder(): void

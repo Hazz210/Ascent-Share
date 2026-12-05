@@ -6,7 +6,7 @@ use App\Models\File;
 use App\Models\Share;
 use App\Services\SharePreviewService;
 use App\Utils\PathGuard;
-use DateTimeInterface;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Facades\Cache;
@@ -31,11 +31,6 @@ class GenerateSharePreviews implements ShouldQueue
 
   public $tries = 1;
 
-  // tries = 1 alone would fail a job released while the lock is held on its
-  // next pickup. retryUntil lets those releases through for a day, and
-  // maxExceptions still fails the job on its first exception.
-  public $maxExceptions = 1;
-
   public $deleteWhenMissingModels = true;
 
   public function __construct(public Share $share)
@@ -44,9 +39,19 @@ class GenerateSharePreviews implements ShouldQueue
     $this->onQueue(self::QUEUE);
   }
 
+  /**
+   * The per-share lock around anything that restores the loose folder or
+   * removes it: this job's folder delete, adding files and cloning.
+   */
   public static function lockName(Share $share): string
   {
     return 'share-previews:' . $share->id;
+  }
+
+  /** How long a holder of the share lock waits for it before giving up. */
+  public static function lockWaitSeconds(): int
+  {
+    return (int) config('queue.connections.previews.lock_wait', 30);
   }
 
   /**
@@ -68,33 +73,33 @@ class GenerateSharePreviews implements ShouldQueue
     static::dispatch($share);
   }
 
-  public function retryUntil(): DateTimeInterface
-  {
-    return now()->addDay();
-  }
-
   public function handle(SharePreviewService $service): void
   {
-    $lock = Cache::lock(self::lockName($this->share), 86400);
-    if (!$lock->get()) {
-      $this->release(60);
+    $this->share->refresh();
+    $folder = $this->folder();
+
+    foreach ($this->share->files()->where('preview_status', 'pending')->get() as $file) {
+      $source = is_dir($folder) ? PathGuard::singleShareFile($folder, $file->full_path, $file->name) : null;
+      if ($source === null) {
+        $file->preview_status = 'failed';
+        $file->save();
+        continue;
+      }
+      $service->generate($this->share, $file, $source);
+    }
+
+    // Adding files or cloning may be restoring the folder right now, so the
+    // check and delete run under the share lock. If it stays busy, keep the
+    // folder: CreateShareZip or a later preview run will tidy it up.
+    $lock = Cache::lock(self::lockName($this->share), 300);
+    try {
+      $lock->block(self::lockWaitSeconds());
+    } catch (LockTimeoutException $e) {
+      Log::warning('Share previews lock held, keeping the folder after making previews', ['share_id' => $this->share->id]);
       return;
     }
 
     try {
-      $this->share->refresh();
-      $folder = $this->folder();
-
-      foreach ($this->share->files()->where('preview_status', 'pending')->get() as $file) {
-        $source = is_dir($folder) ? PathGuard::singleShareFile($folder, $file->full_path, $file->name) : null;
-        if ($source === null) {
-          $file->preview_status = 'failed';
-          $file->save();
-          continue;
-        }
-        $service->generate($this->share, $file, $source);
-      }
-
       $this->removeFolderIfZipped();
     } finally {
       $lock->release();
@@ -107,7 +112,7 @@ class GenerateSharePreviews implements ShouldQueue
     $this->share->files()->where('preview_status', 'pending')->update(['preview_status' => 'failed']);
 
     // Another job or an add-files request may be using the folder.
-    $lock = Cache::lock(self::lockName($this->share), 86400);
+    $lock = Cache::lock(self::lockName($this->share), 300);
     if (!$lock->get()) {
       Log::warning('Share previews lock held, keeping the folder after a failed preview job', ['share_id' => $this->share->id]);
       return;
@@ -132,6 +137,8 @@ class GenerateSharePreviews implements ShouldQueue
    */
   private function removeFolderIfZipped(): void
   {
+    // Re-read under the lock: adding files sets the share back to pending.
+    $this->share->refresh();
     $folder = $this->folder();
     if ($this->share->file_count > 1 && is_file($folder . '.zip') && $this->share->status === 'ready') {
       CreateShareZip::removeSourceFolder($this->share, $folder);

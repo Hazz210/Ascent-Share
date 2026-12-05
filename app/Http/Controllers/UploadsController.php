@@ -513,7 +513,7 @@ class UploadsController extends Controller
     // queue it would otherwise run the previews job while the lock is held.
     $lock = Cache::lock(GenerateSharePreviews::lockName($share), 300);
     try {
-      $lock->block(30);
+      $lock->block(GenerateSharePreviews::lockWaitSeconds());
     } catch (LockTimeoutException $e) {
       return response()->json(['status' => 'error', 'message' => 'This share is busy, please try again shortly'], 409);
     }

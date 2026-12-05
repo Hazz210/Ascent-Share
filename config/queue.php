@@ -52,6 +52,8 @@ return [
             'queue' => 'previews',
             'retry_after' => 86400,
             'after_commit' => false,
+            // Seconds to wait for a share's previews lock (GenerateSharePreviews::lockName).
+            'lock_wait' => 30,
         ],
 
         'beanstalkd' => [
