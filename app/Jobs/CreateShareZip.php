@@ -45,27 +45,16 @@ class CreateShareZip implements ShouldQueue
     if ($this->share->file_count == 1) {
       $this->share->status = 'ready';
       $this->share->save();
-      GenerateSharePreviews::dispatchFor($this->share);
+      $this->queuePreviews();
       RecalculatePhysicalStorage::dispatch();
       return;
     }
 
+    $sourcePath = storage_path('app/shares/' . $user_folder . '/' . $this->share->long_id);
     try {
-      $sourcePath = storage_path('app/shares/' . $user_folder . '/' . $this->share->long_id);
       $this->createZipFromDirectory($sourcePath, $zipPath);
       $this->share->status = 'ready';
       $this->share->save();
-      // The zip now holds everything, so drop the loose copies to keep disk
-      // use at one copy per share. Adding files unpacks the zip again first
-      // (Share::restoreFolderFromZip), single files are read straight from
-      // the zip, and clones hard-link the zip. Photos and videos are still
-      // needed for their previews, so GenerateSharePreviews drops the folder
-      // once it is done with them.
-      GenerateSharePreviews::dispatchFor($this->share);
-      if (!$this->share->files()->where('preview_status', 'pending')->exists()) {
-        self::removeSourceFolder($this->share, $sourcePath);
-      }
-      RecalculatePhysicalStorage::dispatch();
     } catch (\Exception $e) {
       // Don't leave a half-written zip behind: the check at the top would
       // treat it as finished on the next run.
@@ -75,6 +64,34 @@ class CreateShareZip implements ShouldQueue
       $this->share->status = 'failed';
       $this->share->save();
       Log::error('Error creating share zip: ' . $e->getMessage());
+      return;
+    }
+
+    // The zip now holds everything, so drop the loose copies to keep disk
+    // use at one copy per share. Adding files unpacks the zip again first
+    // (Share::restoreFolderFromZip), single files are read straight from
+    // the zip, and clones hard-link the zip. Photos and videos are still
+    // needed for their previews, so GenerateSharePreviews drops the folder
+    // once it is done with them. If the previews can't be queued, keep the
+    // folder: the zip is good, so the share stays ready.
+    if ($this->queuePreviews() && !$this->share->files()->where('preview_status', 'pending')->exists()) {
+      self::removeSourceFolder($this->share, $sourcePath);
+    }
+    RecalculatePhysicalStorage::dispatch();
+  }
+
+  /**
+   * Queue the gallery previews. A failure here only costs the previews, so
+   * it is logged rather than failing a share whose files are fine.
+   */
+  private function queuePreviews(): bool
+  {
+    try {
+      GenerateSharePreviews::dispatchFor($this->share);
+      return true;
+    } catch (\Throwable $e) {
+      Log::error('Could not queue share previews', ['share_id' => $this->share->id, 'error' => $e->getMessage()]);
+      return false;
     }
   }
 

@@ -10,6 +10,7 @@ use DateTimeInterface;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 /**
@@ -104,7 +105,19 @@ class GenerateSharePreviews implements ShouldQueue
   {
     $this->share->refresh();
     $this->share->files()->where('preview_status', 'pending')->update(['preview_status' => 'failed']);
-    $this->removeFolderIfZipped();
+
+    // Another job or an add-files request may be using the folder.
+    $lock = Cache::lock(self::lockName($this->share), 86400);
+    if (!$lock->get()) {
+      Log::warning('Share previews lock held, keeping the folder after a failed preview job', ['share_id' => $this->share->id]);
+      return;
+    }
+
+    try {
+      $this->removeFolderIfZipped();
+    } finally {
+      $lock->release();
+    }
   }
 
   private function folder(): string

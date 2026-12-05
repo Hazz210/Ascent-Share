@@ -16,6 +16,7 @@ use App\Models\Download;
 use App\Mail\shareDownloadedMail;
 use App\Jobs\sendEmail;
 use App\Jobs\CreateShareZip;
+use App\Services\SharePreviewService;
 use App\Services\SettingsService;
 use App\Services\PatternGenerator;
 use App\Jobs\cleanSpecificShares;
@@ -1135,10 +1136,11 @@ class SharesController extends Controller
 
     $sourceDir     = storage_path('app/shares/' . $share->path);
     $totalSize     = 0;
+    $idMap         = [];
 
     foreach ($originalFiles as $file) {
       if ($linkZip) {
-        $this->cloneFileRow($file, $clone);
+        $idMap[$file->id] = $this->cloneFileRow($file, $clone)->id;
         $totalSize += $file->size;
         continue;
       }
@@ -1165,7 +1167,7 @@ class SharesController extends Controller
         }
       }
 
-      $this->cloneFileRow($file, $clone);
+      $idMap[$file->id] = $this->cloneFileRow($file, $clone)->id;
 
       $totalSize += $file->size;
     }
@@ -1176,6 +1178,9 @@ class SharesController extends Controller
       $clone->status = 'ready';
     }
     $clone->save();
+
+    // Copy the previews before the zip job, which queues any still missing.
+    app(SharePreviewService::class)->copyAll($share, $clone, $idMap);
 
     if (!$linkZip) {
       CreateShareZip::dispatch($clone);
@@ -1188,9 +1193,9 @@ class SharesController extends Controller
     ]);
   }
 
-  private function cloneFileRow(File $file, Share $clone): void
+  private function cloneFileRow(File $file, Share $clone): File
   {
-    File::create([
+    return File::create([
       'name'          => $file->name,
       'original_name' => $file->original_name,
       'size'          => $file->size,
@@ -1199,6 +1204,10 @@ class SharesController extends Controller
       'share_id'      => $clone->id,
       'temp_path'     => null,
       'storage_id'    => $file->storage_id,
+      // A pending preview belongs to the original's job, which won't make
+      // one for the clone, so the clone starts without it.
+      'preview_status'   => $file->preview_status === 'pending' ? 'none' : $file->preview_status,
+      'duration_seconds' => $file->duration_seconds,
     ]);
   }
 }
