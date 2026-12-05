@@ -18,6 +18,7 @@ use App\Mail\shareDownloadedMail;
 use App\Jobs\sendEmail;
 use App\Jobs\CreateShareZip;
 use App\Services\SharePreviewService;
+use App\Services\ShareSelectionZipper;
 use App\Jobs\GenerateSharePreviews;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\Cache;
@@ -456,6 +457,83 @@ class SharesController extends Controller
       'Content-Length' => $fileSize,
       'X-Accel-Buffering' => 'no', // Disable proxy buffering for streaming
     ]);
+  }
+
+  /**
+   * Download the files ticked in the gallery: one file as itself, several as
+   * one streamed zip. Either way it is exactly one counted download, and a
+   * rejected request counts nothing.
+   */
+  public function downloadSelected(Request $request, string $shareId)
+  {
+    $share = Share::where('long_id', $shareId)->with('files')->first();
+    if (!$share || $share->isGone()) {
+      return response()->json(['error' => 'Share not found'], 404);
+    }
+
+    if ($share->password) {
+      $password = $request->input('password');
+      if (!$password) {
+        return response()->json(['error' => 'Password required'], 401);
+      }
+      if (SharePasswords::tooManyAttempts($share)) {
+        return response()->json(['error' => 'Too many wrong passwords. Please try again later.'], 429)
+          ->header('Retry-After', SharePasswords::retryAfter($share));
+      }
+      if (!SharePasswords::check($share, (string) $password)) {
+        return response()->json(['error' => 'Invalid password'], 401);
+      }
+    }
+
+    if ($share->isPastExpiry()) {
+      return response()->json(['error' => 'Share expired'], 410);
+    }
+
+    if ($share->download_limit != null && $share->download_count >= $share->download_limit) {
+      return response()->json(['error' => 'Download limit reached'], 410);
+    }
+
+    if (!$this->checkShareAccess($share)) {
+      return response()->json(['error' => 'Access denied'], 403);
+    }
+
+    $validator = Validator::make($request->all(), [
+      'files' => 'required|array|min:1',
+      'files.*' => 'required|integer',
+    ]);
+    $ids = $validator->fails() ? [] : array_unique(array_map('intval', $request->input('files')));
+    $selected = $share->files->whereIn('id', $ids)->values();
+    if (!$ids || $selected->count() !== count($ids)) {
+      return response()->json(['error' => 'Select files from this share'], 422);
+    }
+
+    if ($selected->count() === 1) {
+      // downloadFile urldecodes its path, so encode it to survive names with % or +
+      $file = $selected->first();
+      $path = $file->full_path ? $file->full_path . '/' . $file->display_name : $file->display_name;
+      return $this->downloadFile($shareId, rawurlencode($path));
+    }
+
+    if ($share->status !== 'ready') {
+      return response()->json(['error' => 'Share is not ready'], 400);
+    }
+
+    $zipPath = storage_path('app/shares/' . $share->path) . '.zip';
+    $zipper = app(ShareSelectionZipper::class);
+    $entries = file_exists($zipPath) ? $zipper->locate($zipPath, $selected) : null;
+    if ($entries === null) {
+      return response()->json(['error' => 'File not found in archive'], 404);
+    }
+
+    if (!$this->createDownloadRecord($share)) {
+      return response()->json(['error' => 'Download limit reached'], 410);
+    }
+
+    return $zipper->response(
+      $zipPath,
+      $entries,
+      $this->sanitizeDownloadFilename($share->name ?? '', 'share') . '-selection.zip'
+    );
   }
 
   public function myShares(Request $request)

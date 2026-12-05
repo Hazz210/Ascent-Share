@@ -276,6 +276,9 @@ Route::group([], function ($router) {
         ->name('shares.downloadFile')
         ->middleware('throttle:share-download');
 
+    //download the files ticked in the gallery [public] - one counted download
+    Route::post('/shares/{share}/download/selected', [SharesController::class, 'downloadSelected'])->name('shares.downloadSelected')->middleware('throttle:share-download');
+
     //gallery thumbs and videos [public, signed] - viewing them never counts as a download
     Route::get('/shares/{share}/gallery/{file}/thumb', [ShareGalleryController::class, 'thumb'])
         ->whereNumber('file')
