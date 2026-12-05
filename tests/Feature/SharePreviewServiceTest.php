@@ -182,6 +182,80 @@ class SharePreviewServiceTest extends TestCase
         $this->assertFileExists($service->videoPath($share, $file));
     }
 
+    private function probeVideo(string $path): string
+    {
+        $probe = new Process([
+            'ffprobe', '-v', 'error', '-select_streams', 'v:0',
+            '-show_entries', 'stream=codec_name,pix_fmt', '-of', 'default=nw=1', $path,
+        ]);
+        $probe->mustRun();
+
+        return trim($probe->getOutput());
+    }
+
+    /**
+     * Cameras and phones record 10-bit and 4:2:2 video (iPhone HEVC, ProRes,
+     * Sony/Canon 10-bit, D-Log), which libx264's High profile rejects unless
+     * the preview is converted to 8-bit 4:2:0.
+     */
+    public function test_ten_bit_422_prores_transcodes_to_8_bit_420(): void
+    {
+        $this->requireFfmpeg();
+
+        $source = $this->dir . '/prores.mov';
+        $this->ffmpeg([
+            '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=25',
+            '-t', '2', '-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le',
+            $source,
+        ]);
+
+        $share = $this->makeShare();
+        $file = $this->makeFile($share, 'prores.mov', 'video/quicktime');
+        $service = new SharePreviewService();
+
+        $this->assertTrue($service->generate($share, $file, $source));
+        $this->assertSame('ready', $file->fresh()->preview_status);
+        $this->assertSame("codec_name=h264\npix_fmt=yuv420p", $this->probeVideo($service->videoPath($share, $file)));
+    }
+
+    public function test_ten_bit_hevc_transcodes_to_8_bit_420(): void
+    {
+        $this->requireFfmpeg();
+
+        $source = $this->dir . '/hevc10.mov';
+        $this->ffmpeg([
+            '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=25',
+            '-t', '2', '-c:v', 'libx265', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p10le', '-tag:v', 'hvc1',
+            $source,
+        ]);
+
+        $share = $this->makeShare();
+        $file = $this->makeFile($share, 'hevc10.mov', 'video/quicktime');
+        $service = new SharePreviewService();
+
+        $this->assertTrue($service->generate($share, $file, $source));
+        $this->assertSame('ready', $file->fresh()->preview_status);
+        $this->assertSame("codec_name=h264\npix_fmt=yuv420p", $this->probeVideo($service->videoPath($share, $file)));
+    }
+
+    public function test_transcode_runs_niced_with_capped_threads(): void
+    {
+        $service = new SharePreviewService();
+
+        $this->assertSame(4, config('queue.connections.previews.ffmpeg_threads'));
+        $command = $service->transcodeCommand('/in.mov', '/out.mp4');
+        $this->assertSame(['nice', '-n', '10', 'ffmpeg'], array_slice($command, 0, 4));
+        $threads = array_search('-threads', $command, true);
+        $this->assertNotFalse($threads);
+        $this->assertSame('4', $command[$threads + 1]);
+        $pixFmt = array_search('-pix_fmt', $command, true);
+        $this->assertSame('yuv420p', $command[$pixFmt + 1]);
+
+        config(['queue.connections.previews.ffmpeg_threads' => 2]);
+        $command = $service->transcodeCommand('/in.mov', '/out.mp4');
+        $this->assertSame('2', $command[array_search('-threads', $command, true) + 1]);
+    }
+
     public function test_bad_video_marks_failed(): void
     {
         $source = $this->dir . '/x.mp4';

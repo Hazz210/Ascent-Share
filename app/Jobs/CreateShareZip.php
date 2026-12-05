@@ -43,9 +43,9 @@ class CreateShareZip implements ShouldQueue
 
     //if there is only one file just leave it alone and set the status to ready
     if ($this->share->file_count == 1) {
+      $this->queuePreviews();
       $this->share->status = 'ready';
       $this->share->save();
-      $this->queuePreviews();
       RecalculatePhysicalStorage::dispatch();
       return;
     }
@@ -53,8 +53,6 @@ class CreateShareZip implements ShouldQueue
     $sourcePath = storage_path('app/shares/' . $user_folder . '/' . $this->share->long_id);
     try {
       $this->createZipFromDirectory($sourcePath, $zipPath);
-      $this->share->status = 'ready';
-      $this->share->save();
     } catch (\Exception $e) {
       // Don't leave a half-written zip behind: the check at the top would
       // treat it as finished on the next run.
@@ -67,6 +65,15 @@ class CreateShareZip implements ShouldQueue
       return;
     }
 
+    // Mark the new photos and videos pending before the share turns ready:
+    // a previews job still running from before only drops the folder once
+    // the share is ready and nothing is pending, so it can't drop it while
+    // these still need it. A failure to queue them is logged, not fatal: the
+    // zip is good, so the share still turns ready and keeps its folder.
+    $queued = $this->queuePreviews();
+    $this->share->status = 'ready';
+    $this->share->save();
+
     // The zip now holds everything, so drop the loose copies to keep disk
     // use at one copy per share. Adding files unpacks the zip again first
     // (Share::restoreFolderFromZip), single files are read straight from
@@ -74,7 +81,7 @@ class CreateShareZip implements ShouldQueue
     // needed for their previews, so GenerateSharePreviews drops the folder
     // once it is done with them. If the previews can't be queued, keep the
     // folder: the zip is good, so the share stays ready.
-    if ($this->queuePreviews() && !$this->share->files()->where('preview_status', 'pending')->exists()) {
+    if ($queued && !$this->share->files()->where('preview_status', 'pending')->exists()) {
       self::removeSourceFolder($this->share, $sourcePath);
     }
     RecalculatePhysicalStorage::dispatch();

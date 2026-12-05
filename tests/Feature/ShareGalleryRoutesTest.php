@@ -246,13 +246,45 @@ class ShareGalleryRoutesTest extends TestCase
         }
     }
 
-    public function test_signed_url_expires_after_12_hours(): void
+    public function test_signed_url_expires_12_hours_after_the_next_hour_boundary(): void
     {
+        $this->travelTo(Carbon::parse('2026-12-05 10:17:42'));
         $this->makeShare();
         $url = $this->filePayload($this->sharePayload(), $this->jpeg)['preview']['thumb_url'];
 
-        $this->travel(13)->hours();
+        $this->assertStringContainsString('expires=' . Carbon::parse('2026-12-05 23:00:00')->getTimestamp(), $url);
 
+        $this->travelTo(Carbon::parse('2026-12-05 22:59:59'));
+        $this->get($url)->assertOk();
+
+        $this->travelTo(Carbon::parse('2026-12-05 23:00:01'));
         $this->get($url)->assertStatus(403);
+    }
+
+    public function test_signed_urls_are_stable_within_the_hour(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-05 10:00:05'));
+        $this->makeShare();
+        $first = $this->filePayload($this->sharePayload(), $this->jpeg)['preview'];
+
+        $this->travelTo(Carbon::parse('2026-12-05 10:59:58'));
+        $again = $this->filePayload($this->sharePayload(), $this->jpeg)['preview'];
+        $this->assertSame($first['thumb_url'], $again['thumb_url']);
+
+        $this->travelTo(Carbon::parse('2026-12-05 11:00:01'));
+        $later = $this->filePayload($this->sharePayload(), $this->jpeg)['preview'];
+        $this->assertNotSame($first['thumb_url'], $later['thumb_url']);
+    }
+
+    public function test_cache_max_age_never_outlives_the_url(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-05 10:30:00'));
+        $this->makeShare();
+        $url = $this->filePayload($this->sharePayload(), $this->jpeg)['preview']['thumb_url'];
+
+        // 25 minutes before the URL expires at 23:00.
+        $this->travelTo(Carbon::parse('2026-12-05 22:35:00'));
+        $cache = $this->get($url)->assertOk()->headers->get('Cache-Control');
+        $this->assertStringContainsString('max-age=1500', $cache);
     }
 }

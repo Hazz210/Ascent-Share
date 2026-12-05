@@ -511,7 +511,7 @@ class UploadsController extends Controller
     // hold its lock from restoring the folder until the stale zip is gone.
     // CreateShareZip is dispatched after the lock is released: on a sync
     // queue it would otherwise run the previews job while the lock is held.
-    $lock = Cache::lock(GenerateSharePreviews::lockName($share), 300);
+    $lock = Cache::lock(GenerateSharePreviews::lockName($share), GenerateSharePreviews::REQUEST_LOCK_SECONDS);
     try {
       $lock->block(GenerateSharePreviews::lockWaitSeconds());
     } catch (LockTimeoutException $e) {

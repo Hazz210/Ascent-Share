@@ -195,17 +195,7 @@ class SharePreviewService
         $part = $dest . '.part';
         $this->ensureDir(dirname($dest));
 
-        $transcode = new Process([
-            'ffmpeg', '-v', 'error', '-y',
-            '-i', $sourcePath,
-            '-map', '0:v:0', '-map', '0:a:0?',
-            '-c:v', 'libx264', '-profile:v', 'high', '-preset', 'veryfast', '-crf', '23',
-            '-vf', "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            '-c:a', 'aac', '-b:a', '128k',
-            '-movflags', '+faststart',
-            '-f', 'mp4',
-            $part,
-        ]);
+        $transcode = new Process($this->transcodeCommand($sourcePath, $part));
         $transcode->setTimeout(null);
         $transcode->run();
 
@@ -227,6 +217,34 @@ class SharePreviewService
         $thumbType = in_array($file->type, ThumbnailService::THUMB_VIDEO_TYPES, true) ? $file->type : 'video/mp4';
 
         return $this->generateThumb($share, $file, $sourcePath, $thumbType);
+    }
+
+    /**
+     * The ffmpeg command that makes a video's MP4 preview. It runs at low
+     * priority with a capped thread count so a long transcode leaves CPU for
+     * the web server and the rest of the host (Plex, Frigate).
+     *
+     * The output is always 8-bit 4:2:0: phones and cameras record 10-bit and
+     * 4:2:2 (HEVC, ProRes, D-Log), which the High profile can't hold and many
+     * browsers can't play.
+     */
+    public function transcodeCommand(string $sourcePath, string $destPath): array
+    {
+        $threads = max(1, (int) config('queue.connections.previews.ffmpeg_threads', 4));
+
+        return [
+            'nice', '-n', '10',
+            'ffmpeg', '-v', 'error', '-y',
+            '-i', $sourcePath,
+            '-map', '0:v:0', '-map', '0:a:0?',
+            '-c:v', 'libx264', '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', '-crf', '23',
+            '-threads', (string) $threads,
+            '-vf', "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            '-c:a', 'aac', '-b:a', '128k',
+            '-movflags', '+faststart',
+            '-f', 'mp4',
+            $destPath,
+        ];
     }
 
     private function probeDuration(string $path): ?float

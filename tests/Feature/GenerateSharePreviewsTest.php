@@ -139,6 +139,28 @@ class GenerateSharePreviewsTest extends TestCase
         $this->assertSame(['a.jpg' => 'pending', 'b.jpg' => 'pending'], $this->statuses($share));
     }
 
+    public function test_create_share_zip_marks_previews_pending_before_the_share_turns_ready(): void
+    {
+        Queue::fake();
+        $share = $this->makeShare([
+            'a.jpg' => [$this->jpeg(), 'image/jpeg'],
+            'b.jpg' => [$this->jpeg(), 'image/jpeg'],
+        ]);
+
+        // A previews job still running from before would drop the folder the
+        // moment the share is ready with nothing pending.
+        $pendingWhenReady = null;
+        Share::saved(function (Share $saved) use ($share, &$pendingWhenReady) {
+            if ($saved->is($share) && $saved->status === 'ready' && $pendingWhenReady === null) {
+                $pendingWhenReady = $saved->files()->where('preview_status', 'pending')->count();
+            }
+        });
+
+        (new CreateShareZip($share))->handle();
+
+        $this->assertSame(2, $pendingWhenReady);
+    }
+
     public function test_job_makes_previews_then_removes_folder(): void
     {
         Queue::fake();
@@ -297,13 +319,124 @@ class GenerateSharePreviewsTest extends TestCase
         $job = new GenerateSharePreviews($this->makeShare([]));
 
         $this->assertSame(0, $job->timeout);
-        $this->assertSame(1, $job->tries);
+        // A worker restart mid-run is retried after retry_after; the job only
+        // works on pending files, so a retry resumes where it stopped.
+        $this->assertSame(3, $job->tries);
+        $this->assertSame(7200, config('queue.connections.previews.retry_after'));
         $this->assertSame('previews', $job->connection);
         $this->assertSame('previews', $job->queue);
         // The lock only guards the folder delete, so the job never releases
         // itself and needs no retry window.
         $this->assertFalse(method_exists($job, 'retryUntil'));
         $this->assertSame(30, GenerateSharePreviews::lockWaitSeconds());
+        // Requests hold the lock across a restore from the zip, which can be long.
+        $this->assertSame(21600, GenerateSharePreviews::REQUEST_LOCK_SECONDS);
+    }
+
+    public function test_folder_is_kept_for_files_added_while_a_run_was_going(): void
+    {
+        Queue::fake();
+        $share = $this->makeShare([
+            'a.jpg' => [$this->jpeg(), 'image/jpeg'],
+            'b.jpg' => [$this->jpeg(), 'image/jpeg'],
+        ]);
+        (new CreateShareZip($share))->handle();
+        $service = app(SharePreviewService::class);
+
+        // Job A has already done a.jpg; b.jpg was added meanwhile and is
+        // pending for job B, which is queued behind it. The share is zipped
+        // and ready again.
+        $a = $share->files()->where('name', 'a.jpg')->first();
+        $service->generate($share, $a, $this->folder($share) . '/a.jpg');
+        $jobA = new GenerateSharePreviews($share->fresh());
+        // Simulate A having fetched its list before b.jpg was added: run only
+        // its folder clean-up step.
+        (fn () => $this->removeFolderIfZipped())->call($jobA);
+
+        $this->assertDirectoryExists($this->folder($share));
+        $this->assertSame(['a.jpg' => 'ready', 'b.jpg' => 'pending'], $this->statuses($share));
+
+        // Job B makes b.jpg's preview from the folder, then drops it.
+        $this->runJob($share);
+
+        $this->assertSame(['a.jpg' => 'ready', 'b.jpg' => 'ready'], $this->statuses($share));
+        $this->assertDirectoryDoesNotExist($this->folder($share));
+        $this->assertFileExists($this->folder($share) . '.zip');
+    }
+
+    public function test_folder_is_kept_when_the_zip_holds_fewer_files_than_the_share(): void
+    {
+        Queue::fake();
+        $share = $this->makeShare([
+            'a.jpg' => [$this->jpeg(), 'image/jpeg'],
+            'b.jpg' => [$this->jpeg(), 'image/jpeg'],
+            'c.pdf' => ['%PDF-1.4 c', 'application/pdf'],
+        ]);
+        (new CreateShareZip($share))->handle();
+
+        // A zip missing a file (a stale zip during a restore, say).
+        $zip = new \ZipArchive();
+        $this->assertTrue($zip->open($this->folder($share) . '.zip'));
+        $zip->deleteName('c.pdf');
+        $zip->close();
+
+        $this->runJob($share);
+
+        $this->assertSame(['a.jpg' => 'ready', 'b.jpg' => 'ready', 'c.pdf' => 'none'], $this->statuses($share));
+        $this->assertDirectoryExists($this->folder($share));
+        $this->assertFileExists($this->folder($share) . '/c.pdf');
+    }
+
+    public function test_zip_folder_entries_do_not_count_as_files(): void
+    {
+        Queue::fake();
+        $share = $this->makeShare([
+            'a.jpg' => [$this->jpeg(), 'image/jpeg'],
+            'sub/b.jpg' => [$this->jpeg(), 'image/jpeg'],
+        ]);
+        (new CreateShareZip($share))->handle();
+
+        // Swap b.jpg for an empty folder entry: two entries, one file.
+        $zip = new \ZipArchive();
+        $this->assertTrue($zip->open($this->folder($share) . '.zip'));
+        $zip->deleteName('sub/b.jpg');
+        $zip->addEmptyDir('other');
+        $zip->close();
+
+        $this->runJob($share);
+
+        $this->assertDirectoryExists($this->folder($share));
+    }
+
+    public function test_share_deleted_mid_run_stops_and_clears_its_previews(): void
+    {
+        Queue::fake();
+        $share = $this->makeShare([
+            'a.jpg' => [$this->jpeg(), 'image/jpeg'],
+            'b.jpg' => [$this->jpeg(), 'image/jpeg'],
+        ]);
+        (new CreateShareZip($share))->handle();
+
+        // Delete the share once the first preview is made, as an owner might
+        // while a long transcode runs.
+        $service = new class extends SharePreviewService {
+            public int $made = 0;
+
+            public function generate(Share $share, File $file, string $sourcePath): bool
+            {
+                $ok = parent::generate($share, $file, $sourcePath);
+                $this->made++;
+                Share::whereKey($share->id)->update(['status' => 'deleted']);
+
+                return $ok;
+            }
+        };
+
+        (new GenerateSharePreviews($share->fresh()))->handle($service);
+
+        $this->assertSame(1, $service->made);
+        $this->assertDirectoryDoesNotExist(storage_path('app/shares/thumbs/' . $share->id));
+        $this->assertSame(1, $share->files()->where('preview_status', 'pending')->count());
     }
 
     public function test_failed_marks_pending_files_failed_and_removes_folder(): void

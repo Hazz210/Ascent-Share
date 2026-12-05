@@ -65,7 +65,17 @@ class ShareGalleryController extends Controller
 
   private static function signedUrl(string $route, array $params): string
   {
-    return URL::temporarySignedRoute($route, now()->addHours(self::URL_LIFETIME_HOURS), $params, absolute: false);
+    return URL::temporarySignedRoute($route, self::urlExpiry(), $params, absolute: false);
+  }
+
+  /**
+   * The next hour boundary plus the URL lifetime, so every visit within the
+   * same hour gets the same URLs and the browser can reuse its cached thumbs
+   * and videos. The URLs therefore last between 12 and 13 hours.
+   */
+  public static function urlExpiry(): \Illuminate\Support\Carbon
+  {
+    return now()->startOfHour()->addHour()->addHours(self::URL_LIFETIME_HOURS);
   }
 
   /**

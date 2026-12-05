@@ -1155,7 +1155,7 @@ class SharesController extends Controller
     // Hold the previews lock while reading the folder, so the previews job
     // can't drop it underneath us. The zip job runs after it is released:
     // on a sync queue it runs the previews job inline, which needs the lock.
-    $lock = Cache::lock(GenerateSharePreviews::lockName($share), 300);
+    $lock = Cache::lock(GenerateSharePreviews::lockName($share), GenerateSharePreviews::REQUEST_LOCK_SECONDS);
     try {
       $lock->block(GenerateSharePreviews::lockWaitSeconds());
     } catch (LockTimeoutException $e) {
