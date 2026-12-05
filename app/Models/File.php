@@ -15,6 +15,12 @@ class File extends Model
         'temp_path',
         'full_path',
         'storage_id',
+        'preview_status',
+        'duration_seconds',
+    ];
+
+    protected $casts = [
+        'duration_seconds' => 'float',
     ];
 
     public function share()
