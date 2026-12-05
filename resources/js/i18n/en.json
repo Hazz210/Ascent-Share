@@ -1510,5 +1510,14 @@
       "expired_on": "Expired {date}",
       "open": "Open share page"
     }
+  },
+  "gallery": {
+    "other_files": "Other files",
+    "selected": "{n} selected",
+    "select_all": "Select all",
+    "clear": "Clear",
+    "download_selected": "Download {n} selected",
+    "download_all": "Download all",
+    "preparing": "Preparing preview…"
   }
 }

@@ -1,0 +1,415 @@
+// The gallery version of the download page (shareGallery.vue). The panel
+// widens, scrolls as a whole, and keeps the header bar pinned to its top.
+
+// Widen the panel's container. #app keeps this ahead of the docked layouts'
+// fixed width.
+#app .main:has(> .download-panel-content--gallery) {
+  width: min(1400px, 95vw, 100%);
+}
+
+@media (min-width: 900px) {
+  body[data-upload-layout="docked_left"] #app:has(.download-panel-content--gallery) {
+    grid-template-columns: min(1400px, 95vw) minmax(0, 1fr);
+  }
+
+  body[data-upload-layout="docked_right"] #app:has(.download-panel-content--gallery) {
+    grid-template-columns: minmax(0, 1fr) min(1400px, 95vw);
+  }
+}
+
+.download-panel-content.download-panel-content--gallery {
+  justify-content: flex-start;
+  align-items: stretch;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-top: 0;
+  padding-bottom: 0;
+
+  // shareGallery.vue renders the header, chips and grid; downloader.vue still
+  // renders the processing banners and the sender's message. Put them in the
+  // spec's order: header, chips, banners, message, grid.
+  > .gallery-header { order: 0; }
+  > .gallery-stats { order: 1; }
+  > .processing-banner { order: 2; }
+  > .share-message { order: 3; margin-top: 0 !important; }
+  > .gallery-body { order: 4; }
+}
+
+.gallery-header {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  padding: 16px 20px;
+  background: var(--primary-button-background-color);
+  color: var(--primary-button-text-color);
+
+  .gallery-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    margin: 0;
+    font-size: 1.2rem;
+    font-weight: bold;
+    color: var(--primary-button-text-color);
+
+    span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    svg {
+      flex-shrink: 0;
+      width: 16px;
+      height: 16px;
+    }
+  }
+
+  .gallery-actions {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-shrink: 0;
+  }
+
+  .gallery-selection {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.85rem;
+    white-space: nowrap;
+  }
+
+  button.gallery-link {
+    height: auto;
+    padding: 0;
+    margin: 0;
+    background: none;
+    color: inherit;
+    font-size: inherit;
+    text-decoration: underline;
+    border-radius: 0;
+
+    &:hover {
+      background: none;
+      color: inherit;
+      opacity: 0.8;
+    }
+  }
+
+  button.gallery-download {
+    margin: 0;
+    white-space: nowrap;
+  }
+
+  @media (max-width: 599px) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+
+    .gallery-actions {
+      flex-direction: column-reverse;
+      align-items: stretch;
+      gap: 8px;
+    }
+
+    .gallery-selection {
+      justify-content: center;
+    }
+  }
+}
+
+.gallery-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 20px;
+  background: var(--panel-section-background-color-alt);
+
+  .stat {
+    color: var(--panel-text-color);
+    font-size: 0.8rem;
+    background: var(--panel-section-background-color);
+    padding: 10px 20px;
+    border-radius: var(--panel-border-radius);
+  }
+}
+
+.gallery-body {
+  width: 100%;
+  padding: 14px;
+
+  .gallery-folder {
+    margin: 10px 0 6px;
+    font-size: 0.8rem;
+    font-weight: 500;
+    color: var(--panel-text-color-alt);
+  }
+
+  .gallery-section:first-child .gallery-folder {
+    margin-top: 0;
+  }
+}
+
+.gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 6px;
+
+  @media (max-width: 599px) {
+    grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+  }
+
+  & + .gallery-folder {
+    margin-top: 14px;
+  }
+}
+
+.gallery-section + .gallery-section,
+.gallery-section + .gallery-other {
+  margin-top: 14px;
+}
+
+.gallery-tile {
+  position: relative;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--panel-item-background-color);
+  cursor: default;
+
+  img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transition: transform 0.2s;
+  }
+
+  &:hover img {
+    transform: scale(1.04);
+  }
+
+  video {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+  }
+
+  &--video:not(.gallery-tile--neutral) {
+    cursor: pointer;
+  }
+
+  &--playing {
+    background: #000;
+  }
+
+  &--selected {
+    outline: 3px solid var(--primary-button-background-color);
+    outline-offset: -3px;
+  }
+
+  .gallery-play {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.85);
+    color: #222;
+    pointer-events: none;
+
+    svg {
+      width: 16px;
+      height: 16px;
+      margin-left: 2px;
+      fill: currentColor;
+    }
+  }
+
+  .gallery-duration {
+    position: absolute;
+    right: 5px;
+    bottom: 5px;
+    padding: 1px 6px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.55);
+    color: #fff;
+    font-size: 0.7rem;
+    pointer-events: none;
+  }
+}
+
+// Photos toggle on a body click once something is selected
+.gallery-body--selecting .gallery-tile:not(.gallery-tile--video) {
+  cursor: pointer;
+}
+
+.gallery-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  height: 100%;
+  padding: 10px;
+  color: var(--panel-text-color);
+  opacity: 0.7;
+
+  svg {
+    width: 24px;
+    height: 24px;
+  }
+
+  .gallery-spinner {
+    width: 20px;
+    height: 20px;
+    animation: gallery-spin 1.2s linear infinite;
+  }
+}
+
+.gallery-placeholder-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+}
+
+// The round tick, top left. Shows on hover, always on touch screens and once
+// anything is selected.
+.gallery-body button.gallery-check {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  margin: 0;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.35);
+  color: transparent;
+  opacity: 0;
+  transition: opacity 0.15s, background 0.15s;
+
+  svg {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+  }
+
+  &:hover {
+    background: rgba(0, 0, 0, 0.55);
+    color: transparent;
+  }
+
+  &:focus-visible {
+    opacity: 1;
+  }
+
+  &[aria-checked="true"] {
+    opacity: 1;
+    border-color: var(--primary-button-background-color);
+    background: var(--primary-button-background-color);
+    color: var(--primary-button-text-color);
+  }
+}
+
+.gallery-tile:hover .gallery-check,
+.gallery-other-row:hover .gallery-check,
+.gallery-body--selecting .gallery-check {
+  opacity: 1 !important;
+}
+
+@media (hover: none) {
+  .gallery-body button.gallery-check {
+    opacity: 1;
+  }
+}
+
+// A playing video keeps its controls clear of the tick
+.gallery-tile--playing:not(.gallery-tile--selected) .gallery-check {
+  opacity: 0 !important;
+}
+
+.gallery-other {
+  font-size: 0.85rem;
+}
+
+.gallery-body .gallery-other-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 3px;
+  padding: 6px 10px 6px 40px;
+  border-radius: 3px;
+  background: var(--panel-item-background-color);
+  color: var(--panel-text-color);
+
+  button.gallery-check {
+    top: 50%;
+    transform: translateY(-50%);
+    left: 8px;
+  }
+
+  button.gallery-check:not([aria-checked="true"]) {
+    border-color: var(--panel-text-color);
+    background: transparent;
+  }
+
+  &--selected {
+    outline: 3px solid var(--primary-button-background-color);
+    outline-offset: -3px;
+  }
+}
+
+.gallery-other-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  svg {
+    flex-shrink: 0;
+    width: 16px;
+    height: 16px;
+  }
+}
+
+.gallery-other-size {
+  flex-shrink: 0;
+  opacity: 0.6;
+  font-size: 0.8rem;
+}
+
+@keyframes gallery-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
