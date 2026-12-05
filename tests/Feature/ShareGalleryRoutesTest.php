@@ -227,4 +227,32 @@ class ShareGalleryRoutesTest extends TestCase
         $this->share->forceFill(['download_limit' => null, 'status' => 'deleted'])->save();
         $this->get($url)->assertNotFound();
     }
+
+    public function test_gallery_responses_are_privately_cached(): void
+    {
+        $this->makeShare();
+        $share = $this->sharePayload();
+
+        foreach ([
+            $this->filePayload($share, $this->jpeg)['preview']['thumb_url'],
+            $this->filePayload($share, $this->mp4)['preview']['video_url'],
+        ] as $url) {
+            $cache = $this->get($url)->assertOk()->headers->get('Cache-Control');
+            $this->assertStringContainsString('private', $cache);
+            $this->assertStringNotContainsString('public', $cache);
+            $this->assertMatchesRegularExpression('/max-age=(\d+)/', $cache);
+            preg_match('/max-age=(\d+)/', $cache, $m);
+            $this->assertLessThanOrEqual(3600, (int) $m[1]);
+        }
+    }
+
+    public function test_signed_url_expires_after_12_hours(): void
+    {
+        $this->makeShare();
+        $url = $this->filePayload($this->sharePayload(), $this->jpeg)['preview']['thumb_url'];
+
+        $this->travel(13)->hours();
+
+        $this->get($url)->assertStatus(403);
+    }
 }

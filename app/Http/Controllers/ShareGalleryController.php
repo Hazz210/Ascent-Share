@@ -19,6 +19,7 @@ class ShareGalleryController extends Controller
   use ChecksShareAccess;
 
   private const URL_LIFETIME_HOURS = 12;
+  private const MAX_CACHE_SECONDS = 3600;
 
   /**
    * The 'preview' entry for a file in the public share payload: null when the
@@ -95,6 +96,16 @@ class ShareGalleryController extends Controller
       return response()->json(['error' => 'Access denied'], 403);
     }
 
-    return $respond($share, $file) ?? response()->json(['error' => 'File not found'], 404);
+    $response = $respond($share, $file);
+    if (!$response) {
+      return response()->json(['error' => 'File not found'], 404);
+    }
+
+    // Private and no longer than the signed URL lives (capped at an hour), so
+    // shared caches never keep it and revoking access takes effect quickly.
+    $maxAge = max(0, min((int) request()->query('expires') - now()->getTimestamp(), self::MAX_CACHE_SECONDS));
+    $response->headers->set('Cache-Control', 'private, max-age=' . $maxAge);
+
+    return $response;
   }
 }
