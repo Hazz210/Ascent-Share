@@ -23,6 +23,7 @@ use App\Http\Controllers\SelfRegistrationController;
 use App\Http\Controllers\BackupsController;
 use App\Http\Controllers\DiagnosticsController;
 use App\Http\Controllers\LivesharesController;
+use App\Http\Controllers\ShareGalleryController;
 
 Route::get('/user', function (Request $request) {
     return $request->user();
@@ -274,6 +275,16 @@ Route::group([], function ($router) {
         ->where('filepath', '.*')
         ->name('shares.downloadFile')
         ->middleware('throttle:share-download');
+
+    //gallery thumbs and videos [public, signed] - viewing them never counts as a download
+    Route::get('/shares/{share}/gallery/{file}/thumb', [ShareGalleryController::class, 'thumb'])
+        ->whereNumber('file')
+        ->name('shares.gallery.thumb')
+        ->middleware('signed:relative');
+    Route::get('/shares/{share}/gallery/{file}/video', [ShareGalleryController::class, 'video'])
+        ->whereNumber('file')
+        ->name('shares.gallery.video')
+        ->middleware('signed:relative');
 
     //use background image [public]
     Route::get('/backgrounds', [BackgroundsController::class, 'list'])->name('backgrounds.list');

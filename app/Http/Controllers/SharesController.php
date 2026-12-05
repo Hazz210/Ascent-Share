@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\ChecksShareAccess;
 use App\Support\SharePasswords;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -30,6 +31,8 @@ use Illuminate\Support\Facades\Validator;
 
 class SharesController extends Controller
 {
+  use ChecksShareAccess;
+
   /**
    * Symfony's Content-Disposition filename cannot contain "/" or "\".
    * Also strip basic header-breaking characters.
@@ -134,6 +137,19 @@ class SharesController extends Controller
 
   private function formatSharePublic(Share $share)
   {
+    $files = $share->files->map(function ($file) use ($share) {
+      return [
+        'id' => $file->id,
+        'name' => $file->display_name, // Show original filename to users
+        'size' => $file->size,
+        'type' => $file->type,
+        'full_path' => $file->full_path,
+        'created_at' => $file->created_at,
+        'updated_at' => $file->updated_at,
+        'preview' => ShareGalleryController::previewPayload($share, $file),
+      ];
+    });
+
     return [
       'id' => $share->id,
       'name' => $share->name,
@@ -143,17 +159,8 @@ class SharesController extends Controller
       'download_count' => $share->download_count,
       'size' => $share->size,
       'file_count' => $share->file_count,
-      'files' => $share->files->map(function ($file) {
-        return [
-          'id' => $file->id,
-          'name' => $file->display_name, // Show original filename to users
-          'size' => $file->size,
-          'type' => $file->type,
-          'full_path' => $file->full_path,
-          'created_at' => $file->created_at,
-          'updated_at' => $file->updated_at
-        ];
-      }),
+      'files' => $files,
+      'has_gallery' => $files->contains(fn ($file) => $file['preview'] !== null && $file['preview']['status'] !== 'none'),
       'user' => [
         'name' => $share->user ? $share->user->name : 'Guest User',
       ],
@@ -191,31 +198,6 @@ class SharesController extends Controller
     }
 
     return false;
-  }
-
-  private function checkShareAccess(Share $share)
-  {
-    if (!$share->public) {
-      //get token from cookie
-      $refreshToken = request()->cookie('refresh_token');
-
-      if (!$refreshToken) {
-        return false;
-      }
-      $user = Auth::setToken($refreshToken)->user();
-
-
-      if (!$user) {
-        return false;
-      }
-      $allowedUser = $share->invite->user;
-      if ($user && $allowedUser && $allowedUser->id == $user->id) {
-        return true;
-      } else {
-        return false;
-      }
-    }
-    return true;
   }
 
   public function download($shareId)
